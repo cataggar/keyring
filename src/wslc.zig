@@ -1515,7 +1515,7 @@ fn runLogin(
 
         if (!containsString(target_servers.items, "ghcr.io")) {
             const has_gh = if (provider_hooks_override == null) blk: {
-                if (gh.lookupStoredCredential(a, "github.com", opts.username) catch null) |cred| {
+                if (gh.lookupStoredCredentialWithPolicy(a, "github.com", opts.username, .none) catch null) |cred| {
                     cred.deinit(a);
                     break :blk true;
                 }

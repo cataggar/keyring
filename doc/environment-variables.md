@@ -62,6 +62,7 @@
 | `XDG_RUNTIME_DIR` | Linux runtime directory used for the default Podman `${XDG_RUNTIME_DIR}/containers/auth.json` path and session runtime sockets. |
 | `XDG_DATA_HOME` | Base data directory on Linux/macOS (when set to an absolute path) for `vault.json`, `ado` `.dat` caches, `keyring service install` D-Bus activation files, and the default `file` backend store. |
 | `XDG_CONFIG_HOME` | Base configuration directory (when set to an absolute path) for `keyring service install` `systemd --user` units, `gh/hosts.yml`, persistent Linux Podman `containers/auth.json`, and `wslc`. |
+| `XDG_STATE_HOME` | Base state directory for `gh/refresh.lock` (defaults to `%LocalAppData%\GitHub CLI` on Windows or `~/.local/state/gh`), shared with `gh` to serialize rotating refresh-token exchanges across processes. |
 
 ## Examples
 

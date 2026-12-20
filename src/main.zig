@@ -146,7 +146,7 @@ pub const Command = union(enum) {
     az_export: struct { dir: []const u8 },
     ado_login: ado.LoginOptions,
     gh_login: gh.LoginOptions,
-    gh_export: struct { dir: []const u8 },
+    gh_export: gh.ExportOptions,
     gh_import: struct { source: ?[]const u8 },
     git_credential: git_credential.Operation,
     git_config: git_credential.ConfigOptions,
@@ -366,9 +366,9 @@ fn runCommand(command: Command, arena: std.mem.Allocator, io: std.Io, stdout: *s
             try stdout.flush();
             break :code 0;
         },
-        .gh_export => |cmd| code: {
+        .gh_export => |opts| code: {
             if (try rejectAdoBackend(stderr, "gh")) break :code 4;
-            break :code try gh.runExport(arena, cmd.dir, stdout, stderr);
+            break :code try gh.runExportWithOptions(arena, opts, stdout, stderr);
         },
         .gh_import => |cmd| code: {
             if (try rejectAdoBackend(stderr, "gh")) break :code 4;
@@ -555,15 +555,18 @@ pub fn parseArgs(args: []const []const u8) ParsedArgs {
             parsed.command = if (gh.parseLoginArgs(rest[1..])) |opts|
                 .{ .gh_login = opts }
             else
-                .{ .usage_error = "usage: keyring gh login [-h|--hostname <host>] [-s|--scopes <scopes>] [-w|--web|--device]" };
-        } else if (rest.len == 2 and std.mem.eql(u8, rest[0], "export") and rest[1].len > 0) {
-            parsed.command = .{ .gh_export = .{ .dir = rest[1] } };
+                .{ .usage_error = "usage: keyring gh login [-h|--hostname <host>] [-s|--scopes <scopes>] [-w|--web|--device] [--expiring]" };
+        } else if (rest.len >= 1 and std.mem.eql(u8, rest[0], "export")) {
+            parsed.command = if (gh.parseExportArgs(rest[1..])) |opts|
+                .{ .gh_export = opts }
+            else
+                .{ .usage_error = "usage: keyring gh export [--include-refresh-tokens] <dir>" };
         } else if (rest.len == 1 and std.mem.eql(u8, rest[0], "import")) {
             parsed.command = .{ .gh_import = .{ .source = null } };
         } else if (rest.len == 2 and std.mem.eql(u8, rest[0], "import") and rest[1].len > 0) {
             parsed.command = .{ .gh_import = .{ .source = rest[1] } };
         } else {
-            parsed.command = .{ .usage_error = "usage: keyring gh <login [options] | export <dir> | import [<dir-or-file>]>" };
+            parsed.command = .{ .usage_error = "usage: keyring gh <login [options] | export [--include-refresh-tokens] <dir> | import [<dir-or-file>]>" };
         }
         return parsed;
     }
@@ -1665,10 +1668,31 @@ test "parseArgs recognizes gh login, export, and import" {
     try std.testing.expectEqualStrings("microsoft.ghe.com", login_short_h.command.gh_login.hostname);
     try std.testing.expectEqualStrings("repo,read:packages", login_short_h.command.gh_login.scopes);
     try std.testing.expectEqual(gh.LoginMode.web, login_short_h.command.gh_login.mode);
+    try std.testing.expect(!login_short_h.command.gh_login.expiring);
+
+    const login_expiring = parseArgs(&.{ "keyring", "gh", "login", "-h", "example.ghe.com", "--expiring", "--device" });
+    try expectCommandTag(.gh_login, login_expiring);
+    try std.testing.expectEqualStrings("example.ghe.com", login_expiring.command.gh_login.hostname);
+    try std.testing.expectEqual(gh.LoginMode.device, login_expiring.command.gh_login.mode);
+    try std.testing.expect(login_expiring.command.gh_login.expiring);
 
     const exp = parseArgs(&.{ "keyring", "gh", "export", "/tmp/gh-out" });
     try expectCommandTag(.gh_export, exp);
     try std.testing.expectEqualStrings("/tmp/gh-out", exp.command.gh_export.dir);
+    try std.testing.expect(!exp.command.gh_export.include_refresh_tokens);
+
+    const exp_ref_before = parseArgs(&.{ "keyring", "gh", "export", "--include-refresh-tokens", "/tmp/gh-out" });
+    try expectCommandTag(.gh_export, exp_ref_before);
+    try std.testing.expectEqualStrings("/tmp/gh-out", exp_ref_before.command.gh_export.dir);
+    try std.testing.expect(exp_ref_before.command.gh_export.include_refresh_tokens);
+
+    const exp_ref_after = parseArgs(&.{ "keyring", "gh", "export", "/tmp/gh-out", "--include-refresh-tokens" });
+    try expectCommandTag(.gh_export, exp_ref_after);
+    try std.testing.expectEqualStrings("/tmp/gh-out", exp_ref_after.command.gh_export.dir);
+    try std.testing.expect(exp_ref_after.command.gh_export.include_refresh_tokens);
+
+    try expectUsage(parseArgs(&.{ "keyring", "gh", "export", "--include-refresh-tokens" }));
+    try expectUsage(parseArgs(&.{ "keyring", "gh", "export", "--unknown", "/tmp/gh-out" }));
 
     const imp_local = parseArgs(&.{ "keyring", "gh", "import" });
     try expectCommandTag(.gh_import, imp_local);

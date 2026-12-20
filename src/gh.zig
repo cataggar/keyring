@@ -37,6 +37,12 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const hosts_filename = "hosts.yml";
+pub const refreshable_service_prefix = "gh:_refreshable:";
+pub const refreshable_token_key = "refreshable_oauth_token";
+pub const refresh_expiry_leeway_seconds: i64 = 10 * 60;
+pub const lock_timeout_refresh_leeway_seconds: i64 = 2 * 60;
+pub const refresh_lock_filename = "refresh.lock";
+pub const refresh_lock_timeout_ms: u64 = 60_000;
 const base64_prefix = "go-keyring-base64:";
 const hex_prefix = "go-keyring-encoded:";
 
@@ -60,13 +66,60 @@ const live_secret_store: SecretStore = .{
     .delete = liveSecretDelete,
 };
 
-/// Test-only overrides so unit tests never touch the real user config or OS keyring.
+pub const RefreshPolicy = enum {
+    auto,
+    none,
+};
+
+pub const RefreshStatus = enum {
+    unnecessary,
+    done,
+    inapplicable,
+    expired,
+    failed,
+};
+
+pub const RefreshLockOutcome = enum {
+    acquired,
+    timed_out,
+    unavailable,
+};
+
+/// Test-only overrides so unit tests never touch the real user config, state dir, or OS keyring.
 var secret_store_override: ?SecretStore = null;
 var gh_config_dir_override: ?[]const u8 = null;
+var gh_state_dir_override: ?[]const u8 = null;
+var now_seconds_override: ?*const fn () i64 = null;
+var refresh_lock_override: ?*const fn (lock_path: []const u8) RefreshLockOutcome = null;
 
 pub fn setTestOverrides(store: ?SecretStore, config_dir: ?[]const u8) void {
     secret_store_override = store;
     gh_config_dir_override = config_dir;
+    if (store == null and config_dir == null) {
+        gh_state_dir_override = null;
+        now_seconds_override = null;
+        refresh_lock_override = null;
+    }
+}
+
+pub fn setRefreshTestOverrides(
+    state_dir: ?[]const u8,
+    now_fn: ?*const fn () i64,
+    lock_fn: ?*const fn (lock_path: []const u8) RefreshLockOutcome,
+) void {
+    gh_state_dir_override = state_dir;
+    now_seconds_override = now_fn;
+    refresh_lock_override = lock_fn;
+}
+
+pub fn setHttpTransportTestOverride(transport: ?HttpTransport) void {
+    http_transport_override = transport;
+}
+
+fn nowUtcSeconds() i64 {
+    if (now_seconds_override) |f| return f();
+    const io = Io.Threaded.global_single_threaded.io();
+    return Io.Clock.real.now(io).toSeconds();
 }
 
 fn activeSecretStore() SecretStore {
@@ -84,14 +137,108 @@ fn hasYamlControlChars(s: []const u8) bool {
     return false;
 }
 
+fn pathsReferToSameTarget(
+    gpa: Allocator,
+    src_dir: []const u8,
+    src_file: []const u8,
+    dst_dir: []const u8,
+    dst_file: []const u8,
+) bool {
+    const io = Io.Threaded.global_single_threaded.io();
+    const real_src_file = Io.Dir.cwd().realPathFileAlloc(io, src_file, gpa) catch null;
+    const real_dst_file = Io.Dir.cwd().realPathFileAlloc(io, dst_file, gpa) catch null;
+    if (real_src_file != null and real_dst_file != null) {
+        if (samePathStrings(real_src_file.?, real_dst_file.?)) return true;
+    }
+
+    const real_src_dir = Io.Dir.cwd().realPathFileAlloc(io, src_dir, gpa) catch
+        (std.fs.path.resolve(gpa, &.{src_dir}) catch null);
+    const real_dst_dir = Io.Dir.cwd().realPathFileAlloc(io, dst_dir, gpa) catch
+        (std.fs.path.resolve(gpa, &.{dst_dir}) catch null);
+    if (real_src_dir != null and real_dst_dir != null) {
+        if (samePathStrings(real_src_dir.?, real_dst_dir.?)) return true;
+    }
+    return false;
+}
+
+fn samePathStrings(a: []const u8, b: []const u8) bool {
+    return if (builtin.os.tag == .windows)
+        std.ascii.eqlIgnoreCase(a, b)
+    else
+        std.mem.eql(u8, a, b);
+}
+
+fn zeroHostsSecrets(hosts: []HostConfig) void {
+    for (hosts) |*h| {
+        if (h.oauth_token) |tok| std.crypto.secureZero(u8, @constCast(tok));
+        for (h.users.items) |*u| {
+            if (u.oauth_token) |tok| std.crypto.secureZero(u8, @constCast(tok));
+            if (u.refreshable_oauth_token) |rec| {
+                std.crypto.secureZero(u8, @constCast(rec.access_token));
+                std.crypto.secureZero(u8, @constCast(rec.refresh_token));
+            }
+        }
+    }
+}
+
 pub const KeyValue = struct {
     key: []const u8,
     value: []const u8,
 };
 
+pub const RefreshableTokenRecord = struct {
+    access_token: []const u8,
+    refresh_token: []const u8,
+    expires_in: ?i64 = null,
+    refresh_token_expires_in: ?i64 = null,
+    expires_at: ?i64 = null,
+    refresh_token_expires_at: ?i64 = null,
+
+    pub fn isValid(self: RefreshableTokenRecord) bool {
+        return self.access_token.len > 0 and
+            self.refresh_token.len > 0 and
+            !hasYamlControlChars(self.access_token) and
+            !hasYamlControlChars(self.refresh_token);
+    }
+
+    pub fn dupe(self: RefreshableTokenRecord, gpa: Allocator) Allocator.Error!RefreshableTokenRecord {
+        const at = try gpa.dupe(u8, self.access_token);
+        errdefer {
+            std.crypto.secureZero(u8, at);
+            gpa.free(at);
+        }
+        const rt = try gpa.dupe(u8, self.refresh_token);
+        return .{
+            .access_token = at,
+            .refresh_token = rt,
+            .expires_in = self.expires_in,
+            .refresh_token_expires_in = self.refresh_token_expires_in,
+            .expires_at = self.expires_at,
+            .refresh_token_expires_at = self.refresh_token_expires_at,
+        };
+    }
+
+    pub fn deinit(self: *const RefreshableTokenRecord, gpa: Allocator) void {
+        std.crypto.secureZero(u8, @constCast(self.access_token));
+        gpa.free(self.access_token);
+        std.crypto.secureZero(u8, @constCast(self.refresh_token));
+        gpa.free(self.refresh_token);
+    }
+
+    pub fn needsRefresh(self: RefreshableTokenRecord, now_sec: i64) bool {
+        return self.expiresWithin(now_sec, refresh_expiry_leeway_seconds);
+    }
+
+    pub fn expiresWithin(self: RefreshableTokenRecord, now_sec: i64, leeway_sec: i64) bool {
+        const exp = self.expires_at orelse return true;
+        return now_sec >= exp -| leeway_sec;
+    }
+};
+
 pub const UserConfig = struct {
     username: []const u8,
     oauth_token: ?[]const u8 = null,
+    refreshable_oauth_token: ?RefreshableTokenRecord = null,
 };
 
 pub const HostConfig = struct {
@@ -113,12 +260,32 @@ pub const HostConfig = struct {
         if (self.findUserIndex(username)) |idx| {
             if (oauth_token) |tok| {
                 self.users.items[idx].oauth_token = try gpa.dupe(u8, tok);
+                self.users.items[idx].refreshable_oauth_token = null;
             }
             return;
         }
         try self.users.append(gpa, .{
             .username = try gpa.dupe(u8, username),
             .oauth_token = if (oauth_token) |tok| try gpa.dupe(u8, tok) else null,
+        });
+    }
+
+    pub fn upsertRefreshableUser(
+        self: *HostConfig,
+        gpa: Allocator,
+        username: []const u8,
+        record: RefreshableTokenRecord,
+    ) !void {
+        const duped = try record.dupe(gpa);
+        if (self.findUserIndex(username)) |idx| {
+            self.users.items[idx].oauth_token = null;
+            self.users.items[idx].refreshable_oauth_token = duped;
+            return;
+        }
+        try self.users.append(gpa, .{
+            .username = try gpa.dupe(u8, username),
+            .oauth_token = null,
+            .refreshable_oauth_token = duped,
         });
     }
 };
@@ -131,13 +298,47 @@ pub const FormatMode = enum {
     keyring,
 };
 
-/// Run `keyring gh export <dir>`.
+/// Parse CLI arguments for `keyring gh export [--include-refresh-tokens] <dir>`.
+pub fn parseExportArgs(args: []const []const u8) ?ExportOptions {
+    var dir: ?[]const u8 = null;
+    var include_refresh_tokens = false;
+
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--include-refresh-tokens")) {
+            include_refresh_tokens = true;
+        } else if (arg.len == 0 or arg[0] == '-') {
+            return null;
+        } else if (dir == null) {
+            dir = arg;
+        } else {
+            return null;
+        }
+    }
+    return .{
+        .dir = dir orelse return null,
+        .include_refresh_tokens = include_refresh_tokens,
+    };
+}
+
+/// Run `keyring gh export <dir>` with default options (access-token-only for
+/// refreshable accounts).
 pub fn runExport(
     gpa: Allocator,
     dest_dir_path: []const u8,
     stdout: *Io.Writer,
     stderr: *Io.Writer,
 ) !u8 {
+    return runExportWithOptions(gpa, .{ .dir = dest_dir_path }, stdout, stderr);
+}
+
+/// Run `keyring gh export [--include-refresh-tokens] <dir>`.
+pub fn runExportWithOptions(
+    gpa: Allocator,
+    opts: ExportOptions,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+) !u8 {
+    const dest_dir_path = opts.dir;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -155,6 +356,16 @@ pub fn runExport(
     };
 
     const hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
+    const out_path = try std.fs.path.join(a, &.{ dest_dir_path, hosts_filename });
+    if (pathsReferToSameTarget(a, config_dir, hosts_path, dest_dir_path, out_path)) {
+        try stderr.print(
+            "keyring: gh export: refusing to overwrite active GitHub CLI config at {s}; choose a separate export directory\n",
+            .{hosts_path},
+        );
+        try stderr.flush();
+        return 2;
+    }
+
     const content = readFileIfExists(a, hosts_path) orelse {
         try stderr.print(
             "keyring: gh export: no GitHub CLI config found at {s} (run 'gh auth login' first)\n",
@@ -166,34 +377,212 @@ pub fn runExport(
     defer std.crypto.secureZero(u8, content);
 
     const hosts = try parseHostsYaml(a, content);
+    defer zeroHostsSecrets(hosts.items);
     if (hosts.items.len == 0) {
         try stderr.print("keyring: gh export: no hosts configured in {s}\n", .{hosts_path});
         try stderr.flush();
         return 3;
     }
 
+    const ExportSummaryTag = enum { none, static, access_only, refreshable };
+    const UserExportMeta = struct {
+        tag: ExportSummaryTag = .none,
+        expires_at: ?i64 = null,
+    };
+
+    var meta_per_host = try a.alloc([]UserExportMeta, hosts.items.len);
+    for (hosts.items, 0..) |host, h_idx| {
+        meta_per_host[h_idx] = try a.alloc(UserExportMeta, host.users.items.len);
+        @memset(meta_per_host[h_idx], .{});
+    }
+
     const store = activeSecretStore();
     var exported_hosts: usize = 0;
     var exported_users: usize = 0;
     var missing_users: usize = 0;
+    var omitted_refresh_tokens: usize = 0;
+    var exported_refresh_tokens: usize = 0;
     var saw_locked = false;
     var saw_no_access = false;
 
-    for (hosts.items) |*host| {
+    for (hosts.items, 0..) |*host, h_idx| {
+        const canonical = normalizeHostnameAlloc(a, host.hostname) catch host.hostname;
         const service = try keyringServiceName(a, host.hostname);
+        const ref_service = try refreshableKeyringServiceName(a, host.hostname);
         var host_had_token = false;
 
-        for (host.users.items) |*user| {
+        for (host.users.items, 0..) |*user, u_idx| {
             const is_active = if (host.active_user) |active|
                 std.mem.eql(u8, active, user.username)
             else
                 false;
 
+            // 1. Check non-expiring keyring entry first (`gh:<host>` / `<user>`).
+            var non_expiring_keyring_tok: ?[]u8 = null;
+            var keyring_locked = false;
+            if (store.get(a, service, user.username)) |tok| {
+                if (tok.len > 0) non_expiring_keyring_tok = tok;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Locked => {
+                    saw_locked = true;
+                    keyring_locked = true;
+                },
+                error.NoStorageAccess => saw_no_access = true,
+                else => {},
+            }
+
+            if (non_expiring_keyring_tok) |tok| {
+                user.oauth_token = tok;
+                user.refreshable_oauth_token = null;
+                if (is_active) host.oauth_token = tok;
+                meta_per_host[h_idx][u_idx] = .{ .tag = .static };
+                exported_users += 1;
+                host_had_token = true;
+                continue;
+            }
+
+            // 2. Check refreshable credential (`gh:_refreshable:<host>` / `<user>`, then YAML).
+            var loaded_ref: ?LoadedRefreshable = null;
+            if (!keyring_locked) {
+                if (store.get(a, ref_service, user.username)) |raw| {
+                    defer std.crypto.secureZero(u8, raw);
+                    if (parseRefreshableJson(a, raw)) |rec| {
+                        loaded_ref = .{ .record = rec, .from_keyring = true };
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.InvalidRefreshableRecord => {
+                            try stderr.print(
+                                "keyring: gh export: warning: skipped {s} ({s}): invalid refreshable record in keyring\n",
+                                .{ user.username, host.hostname },
+                            );
+                            user.oauth_token = null;
+                            user.refreshable_oauth_token = null;
+                            if (is_active) host.oauth_token = null;
+                            missing_users += 1;
+                            continue;
+                        },
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Locked => {
+                        saw_locked = true;
+                        keyring_locked = true;
+                    },
+                    error.NoStorageAccess => saw_no_access = true,
+                    else => {},
+                }
+            }
+            if (loaded_ref == null and !keyring_locked) {
+                if (user.refreshable_oauth_token) |yaml_rec| {
+                    loaded_ref = .{
+                        .record = try yaml_rec.dupe(a),
+                        .from_keyring = false,
+                    };
+                }
+            }
+
+            if (loaded_ref) |ref_item| {
+                const effective = refreshCredentialForUser(
+                    a,
+                    store,
+                    canonical,
+                    user.username,
+                    ref_item.record,
+                    ref_item.from_keyring,
+                    true,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Locked => {
+                        saw_locked = true;
+                        user.oauth_token = null;
+                        user.refreshable_oauth_token = null;
+                        if (is_active) host.oauth_token = null;
+                        missing_users += 1;
+                        continue;
+                    },
+                    error.RefreshTokenExpired => {
+                        try stderr.print(
+                            "keyring: gh export: warning: skipped {s} ({s}): refresh token expired; run 'keyring gh login -h {s}' or 'gh auth login -h {s}' to re-authenticate\n",
+                            .{ user.username, host.hostname, host.hostname, host.hostname },
+                        );
+                        user.oauth_token = null;
+                        user.refreshable_oauth_token = null;
+                        if (is_active) host.oauth_token = null;
+                        missing_users += 1;
+                        continue;
+                    },
+                    else => blk: {
+                        if (ref_item.record.expires_at) |exp| {
+                            if (nowUtcSeconds() < exp) {
+                                try stderr.print(
+                                    "keyring: gh export: warning: could not refresh {s} ({s}) ({s}); exporting existing access token\n",
+                                    .{ user.username, host.hostname, @errorName(err) },
+                                );
+                                break :blk RefreshResult{
+                                    .record = ref_item.record,
+                                    .from_keyring = ref_item.from_keyring,
+                                    .status = .failed,
+                                };
+                            }
+                        }
+                        try stderr.print(
+                            "keyring: gh export: warning: skipped {s} ({s}): token refresh failed ({s})\n",
+                            .{ user.username, host.hostname, @errorName(err) },
+                        );
+                        user.oauth_token = null;
+                        user.refreshable_oauth_token = null;
+                        if (is_active) host.oauth_token = null;
+                        missing_users += 1;
+                        continue;
+                    },
+                };
+
+                if (opts.include_refresh_tokens) {
+                    if (effective.record.access_token.ptr != ref_item.record.access_token.ptr) {
+                        std.crypto.secureZero(u8, @constCast(ref_item.record.access_token));
+                        std.crypto.secureZero(u8, @constCast(ref_item.record.refresh_token));
+                    }
+                    user.refreshable_oauth_token = effective.record;
+                    user.oauth_token = null;
+                    if (is_active) host.oauth_token = null;
+                    meta_per_host[h_idx][u_idx] = .{
+                        .tag = .refreshable,
+                        .expires_at = effective.record.expires_at,
+                    };
+                    exported_refresh_tokens += 1;
+                } else {
+                    const exported_at = try a.dupe(u8, effective.record.access_token);
+                    std.crypto.secureZero(u8, @constCast(ref_item.record.access_token));
+                    std.crypto.secureZero(u8, @constCast(ref_item.record.refresh_token));
+                    std.crypto.secureZero(u8, @constCast(effective.record.access_token));
+                    std.crypto.secureZero(u8, @constCast(effective.record.refresh_token));
+                    user.oauth_token = exported_at;
+                    user.refreshable_oauth_token = null;
+                    if (is_active) host.oauth_token = user.oauth_token;
+                    meta_per_host[h_idx][u_idx] = .{
+                        .tag = .access_only,
+                        .expires_at = effective.record.expires_at,
+                    };
+                    omitted_refresh_tokens += 1;
+                }
+                exported_users += 1;
+                host_had_token = true;
+                continue;
+            }
+
+            // 3. Fallback to active mirror slot or plaintext `oauth_token`.
+            if (keyring_locked) {
+                missing_users += 1;
+                continue;
+            }
             if (resolveUserToken(a, store, service, user.username, is_active, user.oauth_token, host.oauth_token)) |tok| {
                 user.oauth_token = tok;
+                user.refreshable_oauth_token = null;
                 if (is_active) {
                     host.oauth_token = tok;
                 }
+                meta_per_host[h_idx][u_idx] = .{ .tag = .static };
                 exported_users += 1;
                 host_had_token = true;
             } else |err| switch (err) {
@@ -212,10 +601,12 @@ pub fn runExport(
             }
         }
 
-        // Ensure host.oauth_token reflects the active user's resolved token.
+        // Ensure host.oauth_token reflects the active user's resolved non-refreshable token.
         if (host.active_user) |active| {
             if (host.findUserIndex(active)) |idx| {
-                if (host.users.items[idx].oauth_token) |tok| {
+                if (host.users.items[idx].refreshable_oauth_token != null) {
+                    host.oauth_token = null;
+                } else if (host.users.items[idx].oauth_token) |tok| {
                     host.oauth_token = tok;
                 }
             }
@@ -252,7 +643,6 @@ pub fn runExport(
         },
     };
     defer std.crypto.secureZero(u8, rendered);
-    const out_path = try std.fs.path.join(a, &.{ dest_dir_path, hosts_filename });
     writePrivateFile(dest_dir_path, hosts_filename, rendered) catch |err| {
         try stderr.print("keyring: gh export: failed to write {s}: {s}\n", .{ out_path, @errorName(err) });
         try stderr.flush();
@@ -260,20 +650,65 @@ pub fn runExport(
     };
 
     try stdout.print("Exported GitHub CLI credentials to {s}:\n", .{dest_dir_path});
-    for (hosts.items) |host| {
-        for (host.users.items) |user| {
-            if (user.oauth_token != null) {
-                const active_suffix = if (host.active_user != null and std.mem.eql(u8, host.active_user.?, user.username))
-                    " (active)"
-                else
-                    "";
-                try stdout.print("  {s}: {s}{s}\n", .{ host.hostname, user.username, active_suffix });
+    for (hosts.items, 0..) |host, h_idx| {
+        for (host.users.items, 0..) |user, u_idx| {
+            const meta = meta_per_host[h_idx][u_idx];
+            if (meta.tag == .none) continue;
+            const active_suffix = if (host.active_user != null and std.mem.eql(u8, host.active_user.?, user.username))
+                " (active)"
+            else
+                "";
+            switch (meta.tag) {
+                .static => try stdout.print("  {s}: {s}{s}\n", .{ host.hostname, user.username, active_suffix }),
+                .access_only => {
+                    if (meta.expires_at) |exp| {
+                        var iso_buf: [32]u8 = undefined;
+                        try stdout.print(
+                            "  {s}: {s}{s} (access token only, expires {s})\n",
+                            .{ host.hostname, user.username, active_suffix, formatRfc3339Utc(exp, &iso_buf) },
+                        );
+                    } else {
+                        try stdout.print(
+                            "  {s}: {s}{s} (access token only)\n",
+                            .{ host.hostname, user.username, active_suffix },
+                        );
+                    }
+                },
+                .refreshable => {
+                    if (meta.expires_at) |exp| {
+                        var iso_buf: [32]u8 = undefined;
+                        try stdout.print(
+                            "  {s}: {s}{s} (refreshable, expires {s})\n",
+                            .{ host.hostname, user.username, active_suffix, formatRfc3339Utc(exp, &iso_buf) },
+                        );
+                    } else {
+                        try stdout.print(
+                            "  {s}: {s}{s} (refreshable)\n",
+                            .{ host.hostname, user.username, active_suffix },
+                        );
+                    }
+                },
+                .none => {},
             }
         }
     }
+    if (omitted_refresh_tokens > 0) {
+        try stderr.print(
+            "keyring: gh export: note: exported short-lived access token(s) only for {d} refreshable account(s) to preserve single-use refresh tokens on this machine; pass --include-refresh-tokens for full migration\n",
+            .{omitted_refresh_tokens},
+        );
+        try stderr.flush();
+    }
+    if (exported_refresh_tokens > 0) {
+        try stderr.print(
+            "keyring: gh export: warning: exported single-use rotating refresh token(s) for {d} account(s); the first machine to refresh will invalidate the other machine's refresh token\n",
+            .{exported_refresh_tokens},
+        );
+        try stderr.flush();
+    }
     if (missing_users > 0) {
         try stderr.print(
-            "keyring: gh export: warning: skipped {d} account(s) with no token in keyring\n",
+            "keyring: gh export: warning: skipped {d} account(s) with no usable token\n",
             .{missing_users},
         );
         try stderr.flush();
@@ -291,7 +726,7 @@ pub fn runExport(
 ///
 /// When `source_arg` is:
 /// - `null`: reads local `<gh_config_dir>/hosts.yml` (migrating plaintext
-///   `oauth_token` entries into the OS keyring in place).
+///   `oauth_token` and `refreshable_oauth_token` entries into the OS keyring in place).
 /// - `"-"`: reads `hosts.yml` content from `stdin`.
 /// - a directory path (or path containing `hosts.yml`): reads `<dir>/hosts.yml`.
 /// - a file path: reads that file directly.
@@ -325,18 +760,61 @@ pub fn runImport(
     defer std.crypto.secureZero(u8, source_content);
 
     const imported_hosts = try parseHostsYaml(a, source_content);
+    defer zeroHostsSecrets(imported_hosts.items);
     if (imported_hosts.items.len == 0) {
         try stderr.writeAll("keyring: gh import: no hosts found in input\n");
         try stderr.flush();
         return 3;
     }
 
+    var lock = acquireRefreshLock(gpa);
+    defer lock.release();
+
     const store = activeSecretStore();
     var imported_users: usize = 0;
 
     for (imported_hosts.items) |host| {
         const service = try keyringServiceName(a, host.hostname);
+        const ref_service = try refreshableKeyringServiceName(a, host.hostname);
         for (host.users.items) |user| {
+            const is_active = if (host.active_user) |active|
+                std.mem.eql(u8, active, user.username)
+            else
+                false;
+
+            if (user.refreshable_oauth_token) |rec| {
+                const json = formatRefreshableJson(a, rec) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidRefreshableRecord => {
+                        try stderr.print(
+                            "keyring: gh import: invalid refreshable token for {s} ({s})\n",
+                            .{ user.username, host.hostname },
+                        );
+                        try stderr.flush();
+                        return 1;
+                    },
+                };
+                defer std.crypto.secureZero(u8, json);
+                store.set(a, ref_service, user.username, json) catch |err| {
+                    try stderr.print(
+                        "keyring: gh import: failed to store refreshable token for {s} ({s}) in keyring: {s}\n",
+                        .{ user.username, host.hostname, @errorName(err) },
+                    );
+                    try stderr.flush();
+                    return switch (err) {
+                        error.NoStorageAccess => 4,
+                        else => 1,
+                    };
+                };
+                // Purge legacy non-expiring slots so they cannot shadow the refreshable entry.
+                store.delete(a, service, user.username) catch {};
+                if (is_active) {
+                    store.delete(a, service, "") catch {};
+                }
+                imported_users += 1;
+                continue;
+            }
+
             const token = user.oauth_token orelse continue;
             store.set(a, service, user.username, token) catch |err| {
                 try stderr.print(
@@ -349,12 +827,10 @@ pub fn runImport(
                     else => 1,
                 };
             };
+            // Purge any stale refreshable entry for this user so both forms cannot coexist.
+            store.delete(a, ref_service, user.username) catch {};
             imported_users += 1;
 
-            const is_active = if (host.active_user) |active|
-                std.mem.eql(u8, active, user.username)
-            else
-                false;
             if (is_active) {
                 store.set(a, service, "", token) catch |err| {
                     try stderr.print(
@@ -372,7 +848,7 @@ pub fn runImport(
     }
 
     if (imported_users == 0) {
-        try stderr.writeAll("keyring: gh import: no oauth_token entries found to import\n");
+        try stderr.writeAll("keyring: gh import: no oauth_token or refreshable_oauth_token entries found to import\n");
         try stderr.flush();
         return 3;
     }
@@ -406,12 +882,13 @@ pub fn runImport(
     });
     for (imported_hosts.items) |host| {
         for (host.users.items) |user| {
-            if (user.oauth_token != null) {
+            if (user.refreshable_oauth_token != null or user.oauth_token != null) {
                 const active_suffix = if (host.active_user != null and std.mem.eql(u8, host.active_user.?, user.username))
                     " (active)"
                 else
                     "";
-                try stdout.print("  {s}: {s}{s}\n", .{ host.hostname, user.username, active_suffix });
+                const ref_suffix = if (user.refreshable_oauth_token != null) " (refreshable)" else "";
+                try stdout.print("  {s}: {s}{s}{s}\n", .{ host.hostname, user.username, active_suffix, ref_suffix });
             }
         }
     }
@@ -521,6 +998,249 @@ pub fn keyringServiceName(gpa: Allocator, hostname: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "gh:{s}", .{hostname});
 }
 
+pub fn refreshableKeyringServiceName(gpa: Allocator, hostname: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}{s}", .{ refreshable_service_prefix, hostname });
+}
+
+fn isLeapYear(year: i64) bool {
+    return (@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0;
+}
+
+fn daysInMonth(year: i64, month: u8) u8 {
+    return switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if (isLeapYear(year)) 29 else 28,
+        else => 0,
+    };
+}
+
+fn daysFromCivil(year: i64, month: u8, day: u8) i64 {
+    const yr = year - @as(i64, if (month <= 2) 1 else 0);
+    const era = @divFloor(yr, 400);
+    const yoe: u64 = @intCast(yr - era * 400);
+    const mp: u64 = @intCast(if (month > 2) month - 3 else month + 9);
+    const doy: u64 = (153 * mp + 2) / 5 + @as(u64, day) - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
+}
+
+fn parseFixedDigits(slice: []const u8) ?u32 {
+    if (slice.len == 0) return null;
+    var acc: u32 = 0;
+    for (slice) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        acc = acc * 10 + @as(u32, c - '0');
+    }
+    return acc;
+}
+
+/// Parse an RFC 3339 / RFC 3339 Nano timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`)
+/// into UTC Unix epoch seconds. Returns `null` on malformed dates or offsets.
+pub fn parseRfc3339EpochSeconds(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len < 20) return null;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't') or s[13] != ':' or s[16] != ':') {
+        return null;
+    }
+
+    const year: i64 = @intCast(parseFixedDigits(s[0..4]) orelse return null);
+    const month_u32 = parseFixedDigits(s[5..7]) orelse return null;
+    const day_u32 = parseFixedDigits(s[8..10]) orelse return null;
+    const hour_u32 = parseFixedDigits(s[11..13]) orelse return null;
+    const minute_u32 = parseFixedDigits(s[14..16]) orelse return null;
+    const second_u32 = parseFixedDigits(s[17..19]) orelse return null;
+
+    if (month_u32 < 1 or month_u32 > 12) return null;
+    const month: u8 = @intCast(month_u32);
+    const max_day = daysInMonth(year, month);
+    if (day_u32 < 1 or day_u32 > max_day) return null;
+    if (hour_u32 > 23 or minute_u32 > 59 or second_u32 > 59) return null;
+
+    var pos: usize = 19;
+    if (pos < s.len and s[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < s.len and std.ascii.isDigit(s[pos])) : (pos += 1) {}
+        if (pos == frac_start or pos - frac_start > 9) return null;
+    }
+
+    if (pos >= s.len) return null;
+    var offset_seconds: i64 = 0;
+    if (s[pos] == 'Z' or s[pos] == 'z') {
+        pos += 1;
+        if (pos != s.len) return null;
+    } else if (s[pos] == '+' or s[pos] == '-') {
+        const sign: i64 = if (s[pos] == '+') 1 else -1;
+        if (pos + 6 != s.len or s[pos + 3] != ':') return null;
+        const off_h = parseFixedDigits(s[pos + 1 .. pos + 3]) orelse return null;
+        const off_m = parseFixedDigits(s[pos + 4 .. pos + 6]) orelse return null;
+        if (off_h > 23 or off_m > 59) return null;
+        offset_seconds = sign * (@as(i64, @intCast(off_h)) * 3600 + @as(i64, @intCast(off_m)) * 60);
+    } else {
+        return null;
+    }
+
+    const days = daysFromCivil(year, month, @intCast(day_u32));
+    const local_sec = days * 86400 +
+        @as(i64, @intCast(hour_u32)) * 3600 +
+        @as(i64, @intCast(minute_u32)) * 60 +
+        @as(i64, @intCast(second_u32));
+    return local_sec - offset_seconds;
+}
+
+/// Format UTC Unix epoch seconds as canonical RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`),
+/// matching `gh`'s stored UTC format.
+pub fn formatRfc3339Utc(epoch_sec: i64, buf: *[32]u8) []const u8 {
+    const days = @divFloor(epoch_sec, 86400);
+    const rem_sec: u64 = @intCast(epoch_sec - days * 86400);
+    const hour = rem_sec / 3600;
+    const minute = (rem_sec % 3600) / 60;
+    const second = rem_sec % 60;
+
+    const z = days + 719468;
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y = @as(i64, @intCast(yoe)) + era * 400;
+    const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp: u64 = (5 * doy + 2) / 153;
+    const day: u64 = doy - (153 * mp + 2) / 5 + 1;
+    const month: u64 = if (mp < 10) mp + 3 else mp - 9;
+    const year: i64 = y + @as(i64, if (month <= 2) 1 else 0);
+
+    if (year >= 0 and year <= 9999) {
+        const y_u: u64 = @intCast(year);
+        return std.fmt.bufPrint(
+            buf,
+            "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z",
+            .{ y_u, month, day, hour, minute, second },
+        ) catch unreachable;
+    }
+    return std.fmt.bufPrint(
+        buf,
+        "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z",
+        .{ year, month, day, hour, minute, second },
+    ) catch unreachable;
+}
+
+const RefreshableJsonWire = struct {
+    access_token: ?[]const u8 = null,
+    refresh_token: ?[]const u8 = null,
+    expires_in: ?i64 = null,
+    refresh_token_expires_in: ?i64 = null,
+    expires_at: ?[]const u8 = null,
+    refresh_token_expires_at: ?[]const u8 = null,
+};
+
+pub fn parseRefreshableJson(gpa: Allocator, raw: []const u8) error{ InvalidRefreshableRecord, OutOfMemory }!RefreshableTokenRecord {
+    var parsed = std.json.parseFromSlice(
+        RefreshableJsonWire,
+        gpa,
+        raw,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidRefreshableRecord,
+    };
+    defer parsed.deinit();
+
+    const w = parsed.value;
+    const at_raw = w.access_token orelse return error.InvalidRefreshableRecord;
+    const rt_raw = w.refresh_token orelse return error.InvalidRefreshableRecord;
+    if (at_raw.len == 0 or rt_raw.len == 0 or hasYamlControlChars(at_raw) or hasYamlControlChars(rt_raw)) {
+        return error.InvalidRefreshableRecord;
+    }
+
+    const expires_at: ?i64 = if (w.expires_at) |ts| blk: {
+        if (ts.len == 0) break :blk null;
+        break :blk parseRfc3339EpochSeconds(ts) orelse return error.InvalidRefreshableRecord;
+    } else null;
+    const rt_expires_at: ?i64 = if (w.refresh_token_expires_at) |ts| blk: {
+        if (ts.len == 0) break :blk null;
+        break :blk parseRfc3339EpochSeconds(ts) orelse return error.InvalidRefreshableRecord;
+    } else null;
+
+    const expires_in: ?i64 = if (w.expires_in) |v| (if (v > 0) v else null) else null;
+    const rt_expires_in: ?i64 = if (w.refresh_token_expires_in) |v| (if (v > 0) v else null) else null;
+
+    const at = try gpa.dupe(u8, at_raw);
+    errdefer {
+        std.crypto.secureZero(u8, at);
+        gpa.free(at);
+    }
+    const rt = try gpa.dupe(u8, rt_raw);
+    return .{
+        .access_token = at,
+        .refresh_token = rt,
+        .expires_in = expires_in,
+        .refresh_token_expires_in = rt_expires_in,
+        .expires_at = expires_at,
+        .refresh_token_expires_at = rt_expires_at,
+    };
+}
+
+fn writeJsonStringEscaped(writer: *Io.Writer, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+/// Encode a `RefreshableTokenRecord` in `gh`'s exact keyring JSON schema
+/// (`access_token`, `refresh_token`, and optional `expires_in`,
+/// `refresh_token_expires_in`, `expires_at`, `refresh_token_expires_at`).
+pub fn formatRefreshableJson(gpa: Allocator, record: RefreshableTokenRecord) error{ InvalidRefreshableRecord, OutOfMemory }![]u8 {
+    if (!record.isValid()) return error.InvalidRefreshableRecord;
+
+    var out = Io.Writer.Allocating.init(gpa);
+    errdefer {
+        std.crypto.secureZero(u8, out.written());
+        out.deinit();
+    }
+
+    const w = &out.writer;
+    w.writeAll("{\"access_token\":") catch return error.OutOfMemory;
+    writeJsonStringEscaped(w, record.access_token) catch return error.OutOfMemory;
+    w.writeAll(",\"refresh_token\":") catch return error.OutOfMemory;
+    writeJsonStringEscaped(w, record.refresh_token) catch return error.OutOfMemory;
+
+    if (record.expires_in) |v| {
+        if (v > 0) w.print(",\"expires_in\":{d}", .{v}) catch return error.OutOfMemory;
+    }
+    if (record.refresh_token_expires_in) |v| {
+        if (v > 0) w.print(",\"refresh_token_expires_in\":{d}", .{v}) catch return error.OutOfMemory;
+    }
+    if (record.expires_at) |ts| {
+        var iso_buf: [32]u8 = undefined;
+        const iso = formatRfc3339Utc(ts, &iso_buf);
+        w.writeAll(",\"expires_at\":") catch return error.OutOfMemory;
+        writeJsonStringEscaped(w, iso) catch return error.OutOfMemory;
+    }
+    if (record.refresh_token_expires_at) |ts| {
+        var iso_buf: [32]u8 = undefined;
+        const iso = formatRfc3339Utc(ts, &iso_buf);
+        w.writeAll(",\"refresh_token_expires_at\":") catch return error.OutOfMemory;
+        writeJsonStringEscaped(w, iso) catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
 /// Decode a secret read from an OS keyring, stripping `zalando/go-keyring`'s
 /// `go-keyring-base64:` or `go-keyring-encoded:` prefix if present.
 pub fn decodeKeyringSecret(gpa: Allocator, raw: []const u8) ![]u8 {
@@ -561,6 +1281,34 @@ pub fn encodeDarwinKeyringSecret(gpa: Allocator, token: []const u8) ![]u8 {
     return out;
 }
 
+const PendingRefreshable = struct {
+    access_token: ?[]const u8 = null,
+    refresh_token: ?[]const u8 = null,
+    expires_in: ?i64 = null,
+    refresh_token_expires_in: ?i64 = null,
+    expires_at: ?i64 = null,
+    refresh_token_expires_at: ?i64 = null,
+    invalid: bool = false,
+
+    fn flushInto(self: *PendingRefreshable, user: *UserConfig) void {
+        defer self.* = .{};
+        if (self.invalid) return;
+        const at = self.access_token orelse return;
+        const rt = self.refresh_token orelse return;
+        const rec: RefreshableTokenRecord = .{
+            .access_token = at,
+            .refresh_token = rt,
+            .expires_in = self.expires_in,
+            .refresh_token_expires_in = self.refresh_token_expires_in,
+            .expires_at = self.expires_at,
+            .refresh_token_expires_at = self.refresh_token_expires_at,
+        };
+        if (rec.isValid()) {
+            user.refreshable_oauth_token = rec;
+        }
+    }
+};
+
 /// Parse a `hosts.yml` file into an ordered list of `HostConfig` entries.
 pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanaged(HostConfig) {
     var hosts: std.ArrayListUnmanaged(HostConfig) = .empty;
@@ -571,6 +1319,9 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
     var users_indent: usize = 0;
     var user_entry_indent: ?usize = null;
     var current_user_idx: ?usize = null;
+    var in_refreshable = false;
+    var refreshable_indent: usize = 0;
+    var pending_refreshable: PendingRefreshable = .{};
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     while (lines.next()) |raw_line| {
@@ -581,6 +1332,15 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
         const indent = countIndent(line_no_cr);
         const kv = splitYamlKeyValue(trimmed) orelse continue;
 
+        if (in_refreshable and indent <= refreshable_indent) {
+            if (current_host) |h| {
+                if (current_user_idx) |u_idx| {
+                    pending_refreshable.flushInto(&h.users.items[u_idx]);
+                }
+            }
+            in_refreshable = false;
+        }
+
         if (indent == 0) {
             if (current_host) |h| try finalizeHost(gpa, h);
             try hosts.append(gpa, .{
@@ -590,6 +1350,8 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
             in_users = false;
             user_entry_indent = null;
             current_user_idx = null;
+            in_refreshable = false;
+            pending_refreshable = .{};
             continue;
         }
 
@@ -602,6 +1364,41 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
         }
 
         if (in_users) {
+            if (in_refreshable) {
+                if (!isEmptyYamlValue(kv.value)) {
+                    if (std.mem.eql(u8, kv.key, "access_token")) {
+                        pending_refreshable.access_token = try gpa.dupe(u8, kv.value);
+                    } else if (std.mem.eql(u8, kv.key, "refresh_token")) {
+                        pending_refreshable.refresh_token = try gpa.dupe(u8, kv.value);
+                    } else if (std.mem.eql(u8, kv.key, "expires_in")) {
+                        if (std.fmt.parseInt(i64, kv.value, 10)) |v| {
+                            if (v > 0) pending_refreshable.expires_in = v;
+                        } else |_| {
+                            pending_refreshable.invalid = true;
+                        }
+                    } else if (std.mem.eql(u8, kv.key, "refresh_token_expires_in")) {
+                        if (std.fmt.parseInt(i64, kv.value, 10)) |v| {
+                            if (v > 0) pending_refreshable.refresh_token_expires_in = v;
+                        } else |_| {
+                            pending_refreshable.invalid = true;
+                        }
+                    } else if (std.mem.eql(u8, kv.key, "expires_at")) {
+                        if (parseRfc3339EpochSeconds(kv.value)) |ts| {
+                            pending_refreshable.expires_at = ts;
+                        } else {
+                            pending_refreshable.invalid = true;
+                        }
+                    } else if (std.mem.eql(u8, kv.key, "refresh_token_expires_at")) {
+                        if (parseRfc3339EpochSeconds(kv.value)) |ts| {
+                            pending_refreshable.refresh_token_expires_at = ts;
+                        } else {
+                            pending_refreshable.invalid = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
             if (user_entry_indent == null or indent <= user_entry_indent.?) {
                 user_entry_indent = indent;
                 try host.users.append(gpa, .{
@@ -611,6 +1408,10 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
             } else if (current_user_idx) |u_idx| {
                 if (std.mem.eql(u8, kv.key, "oauth_token") and !isEmptyYamlValue(kv.value)) {
                     host.users.items[u_idx].oauth_token = try gpa.dupe(u8, kv.value);
+                } else if (std.mem.eql(u8, kv.key, refreshable_token_key)) {
+                    in_refreshable = true;
+                    refreshable_indent = indent;
+                    pending_refreshable = .{};
                 }
             }
             continue;
@@ -642,6 +1443,13 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
         }
     }
 
+    if (in_refreshable) {
+        if (current_host) |h| {
+            if (current_user_idx) |u_idx| {
+                pending_refreshable.flushInto(&h.users.items[u_idx]);
+            }
+        }
+    }
     if (current_host) |h| try finalizeHost(gpa, h);
     return hosts;
 }
@@ -649,7 +1457,10 @@ pub fn parseHostsYaml(gpa: Allocator, content: []const u8) !std.ArrayListUnmanag
 fn finalizeHost(gpa: Allocator, host: *HostConfig) !void {
     if (host.active_user) |active| {
         if (host.findUserIndex(active)) |idx| {
-            if (host.users.items[idx].oauth_token == null and host.oauth_token != null) {
+            if (host.users.items[idx].oauth_token == null and
+                host.users.items[idx].refreshable_oauth_token == null and
+                host.oauth_token != null)
+            {
                 host.users.items[idx].oauth_token = try gpa.dupe(u8, host.oauth_token.?);
             }
         } else {
@@ -660,7 +1471,10 @@ fn finalizeHost(gpa: Allocator, host: *HostConfig) !void {
         }
     } else if (host.users.items.len > 0) {
         host.active_user = try gpa.dupe(u8, host.users.items[0].username);
-        if (host.users.items[0].oauth_token == null and host.oauth_token != null) {
+        if (host.users.items[0].oauth_token == null and
+            host.users.items[0].refreshable_oauth_token == null and
+            host.oauth_token != null)
+        {
             host.users.items[0].oauth_token = try gpa.dupe(u8, host.oauth_token.?);
         }
     }
@@ -701,7 +1515,11 @@ pub fn mergeHosts(
         }
 
         for (inc.users.items) |u| {
-            try dst.upsertUser(gpa, u.username, u.oauth_token);
+            if (u.refreshable_oauth_token) |rec| {
+                try dst.upsertRefreshableUser(gpa, u.username, rec);
+            } else {
+                try dst.upsertUser(gpa, u.username, u.oauth_token);
+            }
         }
 
         for (inc.extra_fields.items) |extra| {
@@ -752,7 +1570,27 @@ pub fn formatHostsYaml(gpa: Allocator, hosts: []const HostConfig, mode: FormatMo
                 }
                 switch (mode) {
                     .plaintext => {
-                        if (user.oauth_token) |tok| {
+                        if (user.refreshable_oauth_token) |rec| {
+                            if (!rec.isValid()) return error.InvalidHostsYaml;
+                            try out.writer.print(
+                                "        {s}:\n            {s}:\n                access_token: {s}\n                refresh_token: {s}\n",
+                                .{ user.username, refreshable_token_key, rec.access_token, rec.refresh_token },
+                            );
+                            if (rec.expires_in) |v| {
+                                if (v > 0) try out.writer.print("                expires_in: {d}\n", .{v});
+                            }
+                            if (rec.expires_at) |ts| {
+                                var iso_buf: [32]u8 = undefined;
+                                try out.writer.print("                expires_at: {s}\n", .{formatRfc3339Utc(ts, &iso_buf)});
+                            }
+                            if (rec.refresh_token_expires_in) |v| {
+                                if (v > 0) try out.writer.print("                refresh_token_expires_in: {d}\n", .{v});
+                            }
+                            if (rec.refresh_token_expires_at) |ts| {
+                                var iso_buf: [32]u8 = undefined;
+                                try out.writer.print("                refresh_token_expires_at: {s}\n", .{formatRfc3339Utc(ts, &iso_buf)});
+                            }
+                        } else if (user.oauth_token) |tok| {
                             if (hasYamlControlChars(tok)) return error.InvalidHostsYaml;
                             try out.writer.print(
                                 "        {s}:\n            oauth_token: {s}\n",
@@ -775,17 +1613,26 @@ pub fn formatHostsYaml(gpa: Allocator, hosts: []const HostConfig, mode: FormatMo
         }
 
         if (mode == .plaintext) {
-            const active_tok = host.oauth_token orelse blk: {
-                if (host.active_user) |active| {
-                    if (host.findUserIndex(active)) |idx| {
-                        break :blk host.users.items[idx].oauth_token;
-                    }
+            const active_is_refreshable = if (host.active_user) |active| blk: {
+                if (host.findUserIndex(active)) |idx| {
+                    break :blk host.users.items[idx].refreshable_oauth_token != null;
                 }
-                break :blk null;
-            };
-            if (active_tok) |tok| {
-                if (hasYamlControlChars(tok)) return error.InvalidHostsYaml;
-                try out.writer.print("    oauth_token: {s}\n", .{tok});
+                break :blk false;
+            } else false;
+
+            if (!active_is_refreshable) {
+                const active_tok = host.oauth_token orelse blk: {
+                    if (host.active_user) |active| {
+                        if (host.findUserIndex(active)) |idx| {
+                            break :blk host.users.items[idx].oauth_token;
+                        }
+                    }
+                    break :blk null;
+                };
+                if (active_tok) |tok| {
+                    if (hasYamlControlChars(tok)) return error.InvalidHostsYaml;
+                    try out.writer.print("    oauth_token: {s}\n", .{tok});
+                }
             }
         }
 
@@ -876,6 +1723,104 @@ pub fn resolveGhConfigDir(gpa: Allocator) ?[]u8 {
     const home = msal_cache.getHome(gpa) orelse return null;
     defer gpa.free(home);
     return std.fs.path.join(gpa, &.{ home, ".config", "gh" }) catch null;
+}
+
+/// Resolve the GitHub CLI state directory following `cli/go-gh` `config.StateDir()`:
+/// 1. `$XDG_STATE_HOME/gh`
+/// 2. `%LocalAppData%\GitHub CLI` (on Windows)
+/// 3. `~/.local/state/gh`
+pub fn resolveGhStateDir(gpa: Allocator) ?[]u8 {
+    if (gh_state_dir_override) |override| {
+        return gpa.dupe(u8, override) catch null;
+    }
+    if (getEnvVarOwned(gpa, "XDG_STATE_HOME")) |xdg| {
+        defer gpa.free(xdg);
+        if (xdg.len > 0) {
+            return std.fs.path.join(gpa, &.{ xdg, "gh" }) catch null;
+        }
+    }
+    if (builtin.os.tag == .windows) {
+        if (getEnvVarOwned(gpa, "LocalAppData")) |local_app_data| {
+            defer gpa.free(local_app_data);
+            if (local_app_data.len > 0) {
+                return std.fs.path.join(gpa, &.{ local_app_data, "GitHub CLI" }) catch null;
+            }
+        }
+    }
+    if (gh_config_dir_override) |cfg_override| {
+        return std.fs.path.join(gpa, &.{ cfg_override, ".state" }) catch null;
+    }
+    const home = msal_cache.getHome(gpa) orelse return null;
+    defer gpa.free(home);
+    return std.fs.path.join(gpa, &.{ home, ".local", "state", "gh" }) catch null;
+}
+
+var in_process_refresh_mutex: Io.Mutex = .init;
+
+const RefreshLock = struct {
+    file: ?Io.File = null,
+    outcome: RefreshLockOutcome = .unavailable,
+
+    fn isHeld(self: RefreshLock) bool {
+        return self.outcome == .acquired;
+    }
+
+    fn release(self: *RefreshLock) void {
+        const io = Io.Threaded.global_single_threaded.io();
+        if (self.file) |f| {
+            f.unlock(io);
+            f.close(io);
+            self.file = null;
+        }
+        in_process_refresh_mutex.unlock(io);
+    }
+};
+
+fn acquireRefreshLock(gpa: Allocator) RefreshLock {
+    const io = Io.Threaded.global_single_threaded.io();
+    in_process_refresh_mutex.lockUncancelable(io);
+
+    const state_dir = resolveGhStateDir(gpa) orelse return .{ .outcome = .unavailable };
+    defer gpa.free(state_dir);
+
+    const lock_path = std.fs.path.join(gpa, &.{ state_dir, refresh_lock_filename }) catch {
+        return .{ .outcome = .unavailable };
+    };
+    defer gpa.free(lock_path);
+
+    if (refresh_lock_override) |override_fn| {
+        return .{ .outcome = override_fn(lock_path) };
+    }
+
+    _ = Io.Dir.cwd().createDirPathStatus(io, state_dir, dirPermissions()) catch {
+        return .{ .outcome = .unavailable };
+    };
+
+    const file = Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .read = true,
+        .permissions = filePermissions(),
+    }) catch {
+        return .{ .outcome = .unavailable };
+    };
+
+    const retry_ms: u64 = 50;
+    var waited_ms: u64 = 0;
+    while (true) {
+        const locked = file.tryLock(io, .exclusive) catch {
+            file.close(io);
+            return .{ .outcome = .unavailable };
+        };
+        if (locked) {
+            return .{ .file = file, .outcome = .acquired };
+        }
+        if (waited_ms >= refresh_lock_timeout_ms) {
+            file.close(io);
+            return .{ .outcome = .timed_out };
+        }
+        Io.Clock.Duration.sleep(.{ .clock = .awake, .raw = .fromMilliseconds(@intCast(retry_ms)) }, io) catch {};
+        waited_ms += retry_ms;
+    }
 }
 
 fn liveSecretGet(gpa: Allocator, service: []const u8, account: []const u8) SecretError![]u8 {
@@ -1237,6 +2182,12 @@ pub const LoginOptions = struct {
     hostname: []const u8 = "github.com",
     scopes: []const u8 = default_oauth_scopes,
     mode: LoginMode = .auto,
+    expiring: bool = false,
+};
+
+pub const ExportOptions = struct {
+    dir: []const u8,
+    include_refresh_tokens: bool = false,
 };
 
 pub const GitCredential = struct {
@@ -1244,6 +2195,9 @@ pub const GitCredential = struct {
     token: []u8,
     from_env: bool = false,
     stored_in_keyring: bool = true,
+    refreshable: bool = false,
+    expires_at: ?i64 = null,
+    refresh_token_expires_at: ?i64 = null,
 
     pub fn deinit(self: *const GitCredential, gpa: Allocator) void {
         gpa.free(self.username);
@@ -1255,6 +2209,7 @@ pub const GitCredential = struct {
 pub const AuthError = error{
     InvalidHostname,
     AuthenticationFailed,
+    RefreshTokenExpired,
     NetworkFailure,
     NoStorageAccess,
     Locked,
@@ -1429,8 +2384,590 @@ pub fn isGitHubHost(gpa: Allocator, raw_host: []const u8) bool {
     return false;
 }
 
+const LoadedRefreshable = struct {
+    record: RefreshableTokenRecord,
+    from_keyring: bool,
+
+    fn deinit(self: *const LoadedRefreshable, gpa: Allocator) void {
+        self.record.deinit(gpa);
+    }
+};
+
+const ResolvedUserCredential = struct {
+    token: []u8,
+    from_keyring: bool,
+    refreshable: bool = false,
+    expires_at: ?i64 = null,
+    refresh_token_expires_at: ?i64 = null,
+
+    fn deinit(self: *const ResolvedUserCredential, gpa: Allocator) void {
+        std.crypto.secureZero(u8, self.token);
+        gpa.free(self.token);
+    }
+};
+
+fn readRefreshableRecordForUser(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    username: []const u8,
+    allow_yaml: bool,
+) AuthError!?LoadedRefreshable {
+    const refreshable_service = try refreshableKeyringServiceName(gpa, canonical_host);
+    defer gpa.free(refreshable_service);
+
+    if (store.get(gpa, refreshable_service, username)) |raw| {
+        defer {
+            std.crypto.secureZero(u8, raw);
+            gpa.free(raw);
+        }
+        const rec = parseRefreshableJson(gpa, raw) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidRefreshableRecord => error.StorageFailure,
+        };
+        return .{ .record = rec, .from_keyring = true };
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Locked => return error.Locked,
+        error.EntryNotFound, error.NoStorageAccess, error.StorageFailure => {},
+    }
+
+    if (!allow_yaml) return null;
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const config_dir = resolveGhConfigDir(a) orelse return null;
+    const hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
+    const yaml = readFileIfExists(a, hosts_path) orelse return null;
+    defer std.crypto.secureZero(u8, yaml);
+    const hosts = parseHostsYaml(a, yaml) catch return null;
+
+    for (hosts.items) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.hostname, canonical_host)) continue;
+        for (h.users.items) |u| {
+            if (!std.ascii.eqlIgnoreCase(u.username, username)) continue;
+            if (u.refreshable_oauth_token) |rec| {
+                return .{
+                    .record = try rec.dupe(gpa),
+                    .from_keyring = false,
+                };
+            }
+        }
+    }
+    return null;
+}
+
+/// Remove every stored credential record (both refreshable and non-expiring, in
+/// keyring and `hosts.yml`) for `(canonical_host, username)`, leaving
+/// `active_user` and other accounts untouched (matching `gh`'s
+/// `removeCredentialForUser`). Caller holds `RefreshLock`.
+fn removeCredentialForUserLocked(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    username: []const u8,
+) void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    if (refreshableKeyringServiceName(a, canonical_host)) |ref_svc| {
+        store.delete(a, ref_svc, username) catch {};
+    } else |_| {}
+    if (keyringServiceName(a, canonical_host)) |svc| {
+        store.delete(a, svc, username) catch {};
+    } else |_| {}
+
+    const config_dir = resolveGhConfigDir(a) orelse return;
+    const hosts_path = std.fs.path.join(a, &.{ config_dir, hosts_filename }) catch return;
+    const yaml = readFileIfExists(a, hosts_path) orelse return;
+    defer std.crypto.secureZero(u8, yaml);
+    const hosts = parseHostsYaml(a, yaml) catch return;
+
+    var dirty = false;
+    for (hosts.items) |*h| {
+        if (!std.ascii.eqlIgnoreCase(h.hostname, canonical_host)) continue;
+        for (h.users.items) |*u| {
+            if (!std.ascii.eqlIgnoreCase(u.username, username)) continue;
+            if (u.refreshable_oauth_token != null) {
+                u.refreshable_oauth_token = null;
+                dirty = true;
+            }
+            if (u.oauth_token != null) {
+                u.oauth_token = null;
+                dirty = true;
+            }
+        }
+        if (h.active_user) |active| {
+            if (std.ascii.eqlIgnoreCase(active, username) and h.oauth_token != null) {
+                h.oauth_token = null;
+                dirty = true;
+            }
+        }
+    }
+    if (!dirty) return;
+    const rendered = formatHostsYaml(a, hosts.items, .plaintext) catch return;
+    defer std.crypto.secureZero(u8, rendered);
+    writePrivateFile(config_dir, hosts_filename, rendered) catch {};
+}
+
+fn persistRefreshedRecordLocked(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    username: []const u8,
+    record: RefreshableTokenRecord,
+    to_keyring: bool,
+) AuthError!void {
+    if (to_keyring) {
+        const ref_svc = try refreshableKeyringServiceName(gpa, canonical_host);
+        defer gpa.free(ref_svc);
+        const json = formatRefreshableJson(gpa, record) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidRefreshableRecord => error.StorageFailure,
+        };
+        defer {
+            std.crypto.secureZero(u8, json);
+            gpa.free(json);
+        }
+        store.set(gpa, ref_svc, username, json) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Locked => error.Locked,
+            error.NoStorageAccess => error.NoStorageAccess,
+            error.StorageFailure, error.EntryNotFound => error.StorageFailure,
+        };
+        return;
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const config_dir = resolveGhConfigDir(a) orelse return error.NoStorageAccess;
+    const hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
+    var hosts = if (readFileIfExists(a, hosts_path)) |yaml| blk: {
+        defer std.crypto.secureZero(u8, yaml);
+        break :blk try parseHostsYaml(a, yaml);
+    } else std.ArrayListUnmanaged(HostConfig).empty;
+
+    var found_host = false;
+    for (hosts.items) |*h| {
+        if (!std.ascii.eqlIgnoreCase(h.hostname, canonical_host)) continue;
+        found_host = true;
+        try h.upsertRefreshableUser(a, username, record);
+        if (h.active_user) |active| {
+            if (std.ascii.eqlIgnoreCase(active, username)) {
+                h.oauth_token = null;
+            }
+        }
+        break;
+    }
+    if (!found_host) {
+        var new_host: HostConfig = .{
+            .hostname = try a.dupe(u8, canonical_host),
+            .git_protocol = try a.dupe(u8, "https"),
+            .active_user = try a.dupe(u8, username),
+        };
+        try new_host.upsertRefreshableUser(a, username, record);
+        try hosts.append(a, new_host);
+    }
+
+    const rendered = formatHostsYaml(a, hosts.items, .plaintext) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.StorageFailure,
+    };
+    defer std.crypto.secureZero(u8, rendered);
+    writePrivateFile(config_dir, hosts_filename, rendered) catch return error.StorageFailure;
+}
+
+fn exchangeRefreshToken(
+    gpa: Allocator,
+    canonical_host: []const u8,
+    refresh_token: []const u8,
+) AuthError!RefreshableTokenRecord {
+    const endpoints = try resolveEndpoints(gpa, canonical_host);
+    defer endpoints.deinit(gpa);
+
+    const client_id = getEnvVarOwned(gpa, "KEYRING_GH_CLIENT_ID") orelse
+        try gpa.dupe(u8, default_oauth_client_id);
+    defer gpa.free(client_id);
+
+    const client_secret = getEnvVarOwned(gpa, "KEYRING_GH_CLIENT_SECRET") orelse
+        try gpa.dupe(u8, default_oauth_client_secret);
+    defer {
+        std.crypto.secureZero(u8, client_secret);
+        gpa.free(client_secret);
+    }
+
+    const token_url = try std.fmt.allocPrint(gpa, "{s}/login/oauth/access_token", .{endpoints.oauth_base_url});
+    defer gpa.free(token_url);
+
+    var body = Io.Writer.Allocating.init(gpa);
+    defer {
+        std.crypto.secureZero(u8, body.written());
+        body.deinit();
+    }
+    try writeFormField(&body.writer, "client_id", client_id, true);
+    if (client_secret.len > 0) {
+        try writeFormField(&body.writer, "client_secret", client_secret, false);
+    }
+    try writeFormField(&body.writer, "refresh_token", refresh_token, false);
+    try writeFormField(&body.writer, "grant_type", "refresh_token", false);
+
+    // Anchor token lifetime immediately before the exchange so derived expiry is
+    // never later than the true server-issued expiry.
+    const requested_at = nowUtcSeconds();
+    const raw_json = try activeHttpTransport().postFormJson(gpa, token_url, body.written());
+    defer {
+        std.crypto.secureZero(u8, raw_json);
+        gpa.free(raw_json);
+    }
+
+    var parsed = std.json.parseFromSlice(
+        OAuthTokenResponse,
+        gpa,
+        raw_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.AuthenticationFailed,
+    };
+    defer parsed.deinit();
+
+    if (parsed.value.@"error") |err_code| {
+        if (std.mem.eql(u8, err_code, "bad_refresh_token") or
+            std.mem.eql(u8, err_code, "invalid_grant"))
+        {
+            return error.RefreshTokenExpired;
+        }
+        return error.AuthenticationFailed;
+    }
+
+    const at_raw = parsed.value.access_token orelse return error.AuthenticationFailed;
+    if (at_raw.len == 0 or hasYamlControlChars(at_raw)) return error.AuthenticationFailed;
+
+    // RFC 6749 §6: if the server omits refresh_token, retain the previous one.
+    const rt_raw = if (parsed.value.refresh_token) |rt|
+        (if (rt.len > 0) rt else refresh_token)
+    else
+        refresh_token;
+    if (rt_raw.len == 0 or hasYamlControlChars(rt_raw)) return error.AuthenticationFailed;
+
+    const expires_in: ?i64 = if (parsed.value.expires_in) |v| (if (v > 0) v else null) else null;
+    const rt_expires_in: ?i64 = if (parsed.value.refresh_token_expires_in) |v| (if (v > 0) v else null) else null;
+
+    const at = try gpa.dupe(u8, at_raw);
+    errdefer {
+        std.crypto.secureZero(u8, at);
+        gpa.free(at);
+    }
+    const rt = try gpa.dupe(u8, rt_raw);
+    return .{
+        .access_token = at,
+        .refresh_token = rt,
+        .expires_in = expires_in,
+        .refresh_token_expires_in = rt_expires_in,
+        .expires_at = if (expires_in) |v| requested_at +| v else null,
+        .refresh_token_expires_at = if (rt_expires_in) |v| requested_at +| v else null,
+    };
+}
+
+const RefreshResult = struct {
+    record: RefreshableTokenRecord,
+    from_keyring: bool,
+    status: RefreshStatus,
+
+    fn deinit(self: *const RefreshResult, gpa: Allocator) void {
+        self.record.deinit(gpa);
+    }
+};
+
+/// Renew a refreshable credential when its access token is expired or within
+/// `refresh_expiry_leeway_seconds`, serializing across `gh` and `keyring`
+/// processes with `<GH_STATE_DIR>/refresh.lock`.
+fn refreshCredentialForUser(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    username: []const u8,
+    current: RefreshableTokenRecord,
+    from_keyring: bool,
+    allow_yaml: bool,
+) AuthError!RefreshResult {
+    if (!current.needsRefresh(nowUtcSeconds())) {
+        return .{
+            .record = try current.dupe(gpa),
+            .from_keyring = from_keyring,
+            .status = .unnecessary,
+        };
+    }
+
+    var lock = acquireRefreshLock(gpa);
+    defer lock.release();
+
+    // Re-read under lock: a peer (`gh` or another `keyring` process) may have
+    // already refreshed or removed this credential while we waited.
+    const fresh = (try readRefreshableRecordForUser(gpa, store, canonical_host, username, allow_yaml)) orelse
+        return error.AuthenticationFailed;
+    defer fresh.deinit(gpa);
+
+    const now = nowUtcSeconds();
+    if (!fresh.record.needsRefresh(now)) {
+        return .{
+            .record = try fresh.record.dupe(gpa),
+            .from_keyring = fresh.from_keyring,
+            .status = .unnecessary,
+        };
+    }
+
+    // If the cross-process lock timed out and > 2 minutes remain on the current
+    // access token, return it rather than racing a stuck peer's exchange.
+    if (lock.outcome == .timed_out and !fresh.record.expiresWithin(now, lock_timeout_refresh_leeway_seconds)) {
+        return .{
+            .record = try fresh.record.dupe(gpa),
+            .from_keyring = fresh.from_keyring,
+            .status = .unnecessary,
+        };
+    }
+
+    // Preflight plaintext config-directory writability before spending a
+    // single-use rotating refresh token against the server.
+    if (!fresh.from_keyring) {
+        const cfg_dir = resolveGhConfigDir(gpa) orelse return error.NoStorageAccess;
+        defer gpa.free(cfg_dir);
+        const io = Io.Threaded.global_single_threaded.io();
+        Io.Dir.cwd().access(io, cfg_dir, .{ .write = true }) catch return error.StorageFailure;
+    }
+
+    const renewed = exchangeRefreshToken(gpa, canonical_host, fresh.record.refresh_token) catch |err| {
+        if (err == error.RefreshTokenExpired) {
+            // Always re-read storage before deleting — even when `lock.isHeld()`
+            // is true, a peer using a different `XDG_STATE_HOME` may share the
+            // same OS keyring and have just rotated this single-use token.
+            var still_same_token = true;
+            if (readRefreshableRecordForUser(gpa, store, canonical_host, username, allow_yaml) catch null) |reread| {
+                defer reread.deinit(gpa);
+                if (!std.mem.eql(u8, reread.record.refresh_token, fresh.record.refresh_token)) {
+                    return .{
+                        .record = try reread.record.dupe(gpa),
+                        .from_keyring = reread.from_keyring,
+                        .status = .done,
+                    };
+                }
+            } else {
+                still_same_token = false;
+            }
+            if (lock.isHeld() and still_same_token) {
+                removeCredentialForUserLocked(gpa, store, canonical_host, username);
+            }
+            return error.RefreshTokenExpired;
+        }
+        // Transient failure while current access token has not actually expired yet:
+        // keep using the valid access token rather than failing offline operations.
+        if (err == error.NetworkFailure) {
+            if (fresh.record.expires_at) |exp| {
+                if (nowUtcSeconds() < exp) {
+                    return .{
+                        .record = try fresh.record.dupe(gpa),
+                        .from_keyring = fresh.from_keyring,
+                        .status = .failed,
+                    };
+                }
+            }
+        }
+        return err;
+    };
+    errdefer renewed.deinit(gpa);
+
+    try persistRefreshedRecordLocked(gpa, store, canonical_host, username, renewed, fresh.from_keyring);
+    return .{
+        .record = renewed,
+        .from_keyring = fresh.from_keyring,
+        .status = .done,
+    };
+}
+
+fn resolveRefreshableRecord(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    username: []const u8,
+    record: RefreshableTokenRecord,
+    from_keyring: bool,
+    allow_yaml: bool,
+    policy: RefreshPolicy,
+) AuthError!ResolvedUserCredential {
+    if (policy == .auto and record.needsRefresh(nowUtcSeconds())) {
+        const refreshed = try refreshCredentialForUser(
+            gpa,
+            store,
+            canonical_host,
+            username,
+            record,
+            from_keyring,
+            allow_yaml,
+        );
+        defer refreshed.deinit(gpa);
+        return .{
+            .token = try gpa.dupe(u8, refreshed.record.access_token),
+            .from_keyring = refreshed.from_keyring,
+            .refreshable = true,
+            .expires_at = refreshed.record.expires_at,
+            .refresh_token_expires_at = refreshed.record.refresh_token_expires_at,
+        };
+    }
+
+    return .{
+        .token = try gpa.dupe(u8, record.access_token),
+        .from_keyring = from_keyring,
+        .refreshable = true,
+        .expires_at = record.expires_at,
+        .refresh_token_expires_at = record.refresh_token_expires_at,
+    };
+}
+
+/// Resolve a user's token following `gh` v2.103.3+ `TokenForUser` precedence:
+/// 1. `gh:<host>` / `<user>` (non-expiring keyring)
+/// 2. `gh:_refreshable:<host>` / `<user>` (refreshable keyring JSON)
+/// 3. `hosts.yml` `users.<user>.refreshable_oauth_token` (when `allow_yaml`)
+/// 4. `hosts.yml` `users.<user>.oauth_token` (when `allow_yaml`)
+/// 5. `gh:<host>` / `""` active mirror (when `is_active`)
+/// 6. `hosts.yml` host-level `oauth_token` (when `is_active` and `allow_yaml`)
+fn resolveUserCredential(
+    gpa: Allocator,
+    store: SecretStore,
+    canonical_host: []const u8,
+    service: []const u8,
+    refreshable_service: []const u8,
+    username: []const u8,
+    is_active: bool,
+    user_yaml_tok: ?[]const u8,
+    user_yaml_refreshable: ?RefreshableTokenRecord,
+    host_yaml_tok: ?[]const u8,
+    allow_yaml: bool,
+    refresh_policy: RefreshPolicy,
+) AuthError!?ResolvedUserCredential {
+    var saw_locked = false;
+    var saw_no_access = false;
+
+    // 1. Non-expiring keyring slot `gh:<host>` / `<username>`.
+    if (store.get(gpa, service, username)) |tok| {
+        if (tok.len > 0) {
+            return .{
+                .token = tok,
+                .from_keyring = true,
+                .refreshable = false,
+            };
+        }
+        gpa.free(tok);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Locked => saw_locked = true,
+        error.NoStorageAccess => saw_no_access = true,
+        error.EntryNotFound, error.StorageFailure => {},
+    }
+
+    // 2. Refreshable keyring slot `gh:_refreshable:<host>` / `<username>`.
+    if (!saw_locked) {
+        if (store.get(gpa, refreshable_service, username)) |raw| {
+            defer {
+                std.crypto.secureZero(u8, raw);
+                gpa.free(raw);
+            }
+            const rec = parseRefreshableJson(gpa, raw) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.InvalidRefreshableRecord => error.StorageFailure,
+            };
+            defer rec.deinit(gpa);
+            return try resolveRefreshableRecord(
+                gpa,
+                store,
+                canonical_host,
+                username,
+                rec,
+                true,
+                allow_yaml,
+                refresh_policy,
+            );
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Locked => saw_locked = true,
+            error.NoStorageAccess => saw_no_access = true,
+            error.EntryNotFound, error.StorageFailure => {},
+        }
+    }
+
+    // 3. Plaintext refreshable record in `hosts.yml`.
+    if (allow_yaml and !saw_locked) {
+        if (user_yaml_refreshable) |rec| {
+            return try resolveRefreshableRecord(
+                gpa,
+                store,
+                canonical_host,
+                username,
+                rec,
+                false,
+                allow_yaml,
+                refresh_policy,
+            );
+        }
+    }
+
+    // 4. Plaintext per-user `oauth_token` in `hosts.yml`.
+    if (allow_yaml and !saw_locked) {
+        if (user_yaml_tok) |tok| {
+            if (tok.len > 0) {
+                return .{
+                    .token = try gpa.dupe(u8, tok),
+                    .from_keyring = false,
+                    .refreshable = false,
+                };
+            }
+        }
+    }
+
+    // 5. Active-user mirror slot `gh:<host>` / `""`.
+    if (is_active and !saw_locked) {
+        if (store.get(gpa, service, "")) |tok| {
+            if (tok.len > 0) {
+                return .{
+                    .token = tok,
+                    .from_keyring = true,
+                    .refreshable = false,
+                };
+            }
+            gpa.free(tok);
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Locked => saw_locked = true,
+            error.NoStorageAccess => saw_no_access = true,
+            error.EntryNotFound, error.StorageFailure => {},
+        }
+    }
+
+    // 6. Plaintext host-level `oauth_token` in `hosts.yml`.
+    if (is_active and allow_yaml and !saw_locked) {
+        if (host_yaml_tok) |tok| {
+            if (tok.len > 0) {
+                return .{
+                    .token = try gpa.dupe(u8, tok),
+                    .from_keyring = false,
+                    .refreshable = false,
+                };
+            }
+        }
+    }
+
+    if (saw_locked) return error.Locked;
+    if (saw_no_access and !allow_yaml) return error.NoStorageAccess;
+    return null;
+}
+
 /// Look up an existing credential for `raw_host` from environment variables,
-/// OS keyring (`gh:<canonical_host>`), or `<gh_config_dir>/hosts.yml`.
+/// OS keyring (`gh:<canonical_host>` / `gh:_refreshable:<canonical_host>`), or
+/// `<gh_config_dir>/hosts.yml`, automatically refreshing expiring credentials.
 ///
 /// When `requested_username` is provided (and is not `"x-access-token"`), only
 /// a credential matching that username is returned; unrelated accounts on the
@@ -1439,6 +2976,15 @@ pub fn lookupStoredCredential(
     gpa: Allocator,
     raw_host: []const u8,
     requested_username: ?[]const u8,
+) AuthError!?GitCredential {
+    return lookupStoredCredentialWithPolicy(gpa, raw_host, requested_username, .auto);
+}
+
+pub fn lookupStoredCredentialWithPolicy(
+    gpa: Allocator,
+    raw_host: []const u8,
+    requested_username: ?[]const u8,
+    refresh_policy: RefreshPolicy,
 ) AuthError!?GitCredential {
     if (isStorageDisabled()) return error.NoStorageAccess;
 
@@ -1483,6 +3029,7 @@ pub fn lookupStoredCredential(
     const a = arena_state.allocator();
 
     const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
     const store = activeSecretStore();
 
     var maybe_host_cfg: ?HostConfig = null;
@@ -1503,6 +3050,7 @@ pub fn lookupStoredCredential(
     if (specific_user) |wanted_user| {
         var canonical_user: []const u8 = wanted_user;
         var user_yaml_tok: ?[]const u8 = null;
+        var user_yaml_ref: ?RefreshableTokenRecord = null;
         var host_yaml_tok: ?[]const u8 = null;
         var is_active = false;
 
@@ -1511,6 +3059,7 @@ pub fn lookupStoredCredential(
                 if (std.ascii.eqlIgnoreCase(u.username, wanted_user)) {
                     canonical_user = u.username;
                     user_yaml_tok = u.oauth_token;
+                    user_yaml_ref = u.refreshable_oauth_token;
                     break;
                 }
             }
@@ -1522,32 +3071,83 @@ pub fn lookupStoredCredential(
             }
         }
 
-        if (resolveUserToken(gpa, store, service, canonical_user, is_active, user_yaml_tok, host_yaml_tok)) |tok| {
-            errdefer gpa.free(tok);
-            return .{
-                .username = try gpa.dupe(u8, canonical_user),
-                .token = tok,
-            };
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        }
+        if (resolveUserCredential(
+            gpa,
+            store,
+            canonical,
+            service,
+            refreshable_service,
+            canonical_user,
+            is_active,
+            user_yaml_tok,
+            user_yaml_ref,
+            host_yaml_tok,
+            true,
+            refresh_policy,
+        )) |maybe_res| {
+            if (maybe_res) |res| {
+                errdefer res.deinit(gpa);
+                return .{
+                    .username = try gpa.dupe(u8, canonical_user),
+                    .token = res.token,
+                    .stored_in_keyring = res.from_keyring,
+                    .refreshable = res.refreshable,
+                    .expires_at = res.expires_at,
+                    .refresh_token_expires_at = res.refresh_token_expires_at,
+                };
+            }
+            return null;
+        } else |err| return switch (err) {
+            error.OutOfMemory,
+            error.RefreshTokenExpired,
+            error.Locked,
+            error.NetworkFailure,
+            error.StorageFailure,
+            => err,
+            else => null,
+        };
     }
 
     if (maybe_host_cfg) |h| {
         if (h.active_user) |active| {
             var user_yaml_tok: ?[]const u8 = null;
+            var user_yaml_ref: ?RefreshableTokenRecord = null;
             if (h.findUserIndex(active)) |idx| {
                 user_yaml_tok = h.users.items[idx].oauth_token;
+                user_yaml_ref = h.users.items[idx].refreshable_oauth_token;
             }
-            if (resolveUserToken(gpa, store, service, active, true, user_yaml_tok, h.oauth_token)) |tok| {
-                errdefer gpa.free(tok);
-                return .{
-                    .username = try gpa.dupe(u8, active),
-                    .token = tok,
-                };
+            if (resolveUserCredential(
+                gpa,
+                store,
+                canonical,
+                service,
+                refreshable_service,
+                active,
+                true,
+                user_yaml_tok,
+                user_yaml_ref,
+                h.oauth_token,
+                true,
+                refresh_policy,
+            )) |maybe_res| {
+                if (maybe_res) |res| {
+                    errdefer res.deinit(gpa);
+                    return .{
+                        .username = try gpa.dupe(u8, active),
+                        .token = res.token,
+                        .stored_in_keyring = res.from_keyring,
+                        .refreshable = res.refreshable,
+                        .expires_at = res.expires_at,
+                        .refresh_token_expires_at = res.refresh_token_expires_at,
+                    };
+                }
             } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory,
+                error.RefreshTokenExpired,
+                error.Locked,
+                error.NetworkFailure,
+                error.StorageFailure,
+                => return err,
                 else => {},
             }
         }
@@ -1556,7 +3156,10 @@ pub fn lookupStoredCredential(
     // Fallback: check the active-user mirror slot `gh:<canonical>` / `""`.
     if (store.get(gpa, service, "")) |tok| {
         if (tok.len > 0) {
-            errdefer gpa.free(tok);
+            errdefer {
+                std.crypto.secureZero(u8, tok);
+                gpa.free(tok);
+            }
             const fallback_user = if (maybe_host_cfg) |h| (h.active_user orelse token_username) else token_username;
             return .{
                 .username = try gpa.dupe(u8, fallback_user),
@@ -1573,17 +3176,28 @@ pub fn lookupStoredCredential(
 }
 
 /// Look up an existing credential for `raw_host` exclusively from the OS keyring
-/// (`gh:<canonical_host>`) paired with `<gh_config_dir>/hosts.yml` account metadata.
+/// (`gh:<canonical_host>` or `gh:_refreshable:<canonical_host>`) paired with
+/// `<gh_config_dir>/hosts.yml` account metadata, automatically refreshing
+/// expiring credentials.
 ///
 /// Unlike `lookupStoredCredential`, this function:
 /// - Never reads environment variables (`GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`).
-/// - Never returns plaintext `oauth_token` entries from `hosts.yml`.
+/// - Never returns plaintext `oauth_token` or `refreshable_oauth_token` entries from `hosts.yml`.
 /// - Never synthesizes `"x-access-token"` as a username; the `""` active-user
 ///   mirror slot is only used when `hosts.yml` provides a real `active_user`.
 pub fn lookupStoredKeyringCredential(
     gpa: Allocator,
     raw_host: []const u8,
     requested_username: ?[]const u8,
+) AuthError!?GitCredential {
+    return lookupStoredKeyringCredentialWithPolicy(gpa, raw_host, requested_username, .auto);
+}
+
+pub fn lookupStoredKeyringCredentialWithPolicy(
+    gpa: Allocator,
+    raw_host: []const u8,
+    requested_username: ?[]const u8,
+    refresh_policy: RefreshPolicy,
 ) AuthError!?GitCredential {
     if (isStorageDisabled()) return error.NoStorageAccess;
 
@@ -1601,6 +3215,7 @@ pub fn lookupStoredKeyringCredential(
     const a = arena_state.allocator();
 
     const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
     const store = activeSecretStore();
 
     var maybe_host_cfg: ?HostConfig = null;
@@ -1640,41 +3255,76 @@ pub fn lookupStoredKeyringCredential(
             }
         }
 
-        if (resolveUserToken(gpa, store, service, canonical_user, is_active, null, null)) |tok| {
-            errdefer {
-                std.crypto.secureZero(u8, tok);
-                gpa.free(tok);
+        if (resolveUserCredential(
+            gpa,
+            store,
+            canonical,
+            service,
+            refreshable_service,
+            canonical_user,
+            is_active,
+            null,
+            null,
+            null,
+            false,
+            refresh_policy,
+        )) |maybe_res| {
+            if (maybe_res) |res| {
+                errdefer res.deinit(gpa);
+                return .{
+                    .username = try gpa.dupe(u8, canonical_user),
+                    .token = res.token,
+                    .from_env = false,
+                    .stored_in_keyring = true,
+                    .refreshable = res.refreshable,
+                    .expires_at = res.expires_at,
+                    .refresh_token_expires_at = res.refresh_token_expires_at,
+                };
             }
-            return .{
-                .username = try gpa.dupe(u8, canonical_user),
-                .token = tok,
-                .from_env = false,
-                .stored_in_keyring = true,
-            };
         } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
+            error.OutOfMemory,
+            error.RefreshTokenExpired,
+            error.NetworkFailure,
+            error.StorageFailure,
+            => return err,
             error.Locked => saw_locked = true,
             error.NoStorageAccess => saw_no_access = true,
             else => {},
         }
 
         if (!std.mem.eql(u8, canonical_user, wanted_user)) {
-            if (store.get(gpa, service, wanted_user)) |tok| {
-                if (tok.len > 0) {
-                    errdefer {
-                        std.crypto.secureZero(u8, tok);
-                        gpa.free(tok);
-                    }
+            if (resolveUserCredential(
+                gpa,
+                store,
+                canonical,
+                service,
+                refreshable_service,
+                wanted_user,
+                false,
+                null,
+                null,
+                null,
+                false,
+                refresh_policy,
+            )) |maybe_res| {
+                if (maybe_res) |res| {
+                    errdefer res.deinit(gpa);
                     return .{
                         .username = try gpa.dupe(u8, wanted_user),
-                        .token = tok,
+                        .token = res.token,
                         .from_env = false,
                         .stored_in_keyring = true,
+                        .refreshable = res.refreshable,
+                        .expires_at = res.expires_at,
+                        .refresh_token_expires_at = res.refresh_token_expires_at,
                     };
                 }
-                gpa.free(tok);
             } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory,
+                error.RefreshTokenExpired,
+                error.NetworkFailure,
+                error.StorageFailure,
+                => return err,
                 error.Locked => saw_locked = true,
                 error.NoStorageAccess => saw_no_access = true,
                 else => {},
@@ -1689,19 +3339,38 @@ pub fn lookupStoredKeyringCredential(
         if (h.active_user) |active| {
             const trimmed_active = std.mem.trim(u8, active, " \t\r\n");
             if (trimmed_active.len > 0 and !std.ascii.eqlIgnoreCase(trimmed_active, token_username)) {
-                if (resolveUserToken(gpa, store, service, trimmed_active, true, null, null)) |tok| {
-                    errdefer {
-                        std.crypto.secureZero(u8, tok);
-                        gpa.free(tok);
+                if (resolveUserCredential(
+                    gpa,
+                    store,
+                    canonical,
+                    service,
+                    refreshable_service,
+                    trimmed_active,
+                    true,
+                    null,
+                    null,
+                    null,
+                    false,
+                    refresh_policy,
+                )) |maybe_res| {
+                    if (maybe_res) |res| {
+                        errdefer res.deinit(gpa);
+                        return .{
+                            .username = try gpa.dupe(u8, trimmed_active),
+                            .token = res.token,
+                            .from_env = false,
+                            .stored_in_keyring = true,
+                            .refreshable = res.refreshable,
+                            .expires_at = res.expires_at,
+                            .refresh_token_expires_at = res.refresh_token_expires_at,
+                        };
                     }
-                    return .{
-                        .username = try gpa.dupe(u8, trimmed_active),
-                        .token = tok,
-                        .from_env = false,
-                        .stored_in_keyring = true,
-                    };
                 } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
+                    error.OutOfMemory,
+                    error.RefreshTokenExpired,
+                    error.NetworkFailure,
+                    error.StorageFailure,
+                    => return err,
                     error.Locked => saw_locked = true,
                     error.NoStorageAccess => saw_no_access = true,
                     else => {},
@@ -1715,22 +3384,38 @@ pub fn lookupStoredKeyringCredential(
             if (h.active_user) |active| {
                 if (std.ascii.eqlIgnoreCase(trimmed_u, active)) continue;
             }
-            if (store.get(gpa, service, trimmed_u)) |tok| {
-                if (tok.len > 0) {
-                    errdefer {
-                        std.crypto.secureZero(u8, tok);
-                        gpa.free(tok);
-                    }
+            if (resolveUserCredential(
+                gpa,
+                store,
+                canonical,
+                service,
+                refreshable_service,
+                trimmed_u,
+                false,
+                null,
+                null,
+                null,
+                false,
+                refresh_policy,
+            )) |maybe_res| {
+                if (maybe_res) |res| {
+                    errdefer res.deinit(gpa);
                     return .{
                         .username = try gpa.dupe(u8, trimmed_u),
-                        .token = tok,
+                        .token = res.token,
                         .from_env = false,
                         .stored_in_keyring = true,
+                        .refreshable = res.refreshable,
+                        .expires_at = res.expires_at,
+                        .refresh_token_expires_at = res.refresh_token_expires_at,
                     };
                 }
-                gpa.free(tok);
             } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
+                error.OutOfMemory,
+                error.RefreshTokenExpired,
+                error.NetworkFailure,
+                error.StorageFailure,
+                => return err,
                 error.Locked => saw_locked = true,
                 error.NoStorageAccess => saw_no_access = true,
                 else => {},
@@ -1743,14 +3428,126 @@ pub fn lookupStoredKeyringCredential(
     return null;
 }
 
+/// Store a refreshable GitHub credential for `(raw_host, username)` into
+/// `gh:_refreshable:<host>` (JSON) and update `<gh_config_dir>/hosts.yml`
+/// (purging any legacy `gh:<host>` / `oauth_token` slots so they cannot shadow
+/// the refreshable record). Falls back to plaintext `refreshable_oauth_token`
+/// in `hosts.yml` when the OS keyring is unavailable (failing closed on `Locked`).
+pub fn saveRefreshableUserCredential(
+    gpa: Allocator,
+    raw_host: []const u8,
+    username: []const u8,
+    record: RefreshableTokenRecord,
+) AuthError!bool {
+    if (isStorageDisabled()) return error.NoStorageAccess;
+    if (username.len == 0 or
+        hasYamlControlChars(username) or
+        std.mem.indexOfScalar(u8, username, ':') != null or
+        !record.isValid())
+    {
+        return error.StorageFailure;
+    }
+
+    var lock = acquireRefreshLock(gpa);
+    defer lock.release();
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const canonical = try normalizeHostnameAlloc(a, raw_host);
+    const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
+    const store = activeSecretStore();
+
+    const json = formatRefreshableJson(a, record) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidRefreshableRecord => error.StorageFailure,
+    };
+    defer std.crypto.secureZero(u8, json);
+
+    const stored_in_keyring: bool = blk: {
+        store.set(a, refreshable_service, username, json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Locked => return error.Locked,
+            error.NoStorageAccess, error.StorageFailure, error.EntryNotFound => break :blk false,
+        };
+        break :blk true;
+    };
+
+    // Purge any legacy non-expiring keyring slots for this user/host so a stale
+    // `gh:<host>` entry can never shadow `gh:_refreshable:<host>` in `gh`.
+    store.delete(a, service, username) catch {};
+    store.delete(a, service, "") catch {};
+    if (!stored_in_keyring) {
+        // Also delete any stale refreshable keyring entry before falling back
+        // to plaintext `hosts.yml` so a surviving keyring record cannot shadow it.
+        store.delete(a, refreshable_service, username) catch {};
+        if (store.get(a, refreshable_service, username)) |stale| {
+            std.crypto.secureZero(u8, stale);
+            return error.StorageFailure;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    if (store.get(a, service, username)) |stale| {
+        std.crypto.secureZero(u8, stale);
+        return error.StorageFailure;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    const config_dir = resolveGhConfigDir(a) orelse return error.NoStorageAccess;
+    const local_hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
+
+    var merged_hosts = if (readFileIfExists(a, local_hosts_path)) |existing_yaml| blk: {
+        defer std.crypto.secureZero(u8, existing_yaml);
+        break :blk try parseHostsYaml(a, existing_yaml);
+    } else std.ArrayListUnmanaged(HostConfig).empty;
+
+    var incoming_host = HostConfig{
+        .hostname = canonical,
+        .git_protocol = "https",
+        .active_user = username,
+        .oauth_token = null,
+    };
+    if (stored_in_keyring) {
+        try incoming_host.users.append(a, .{ .username = username });
+    } else {
+        try incoming_host.upsertRefreshableUser(a, username, record);
+    }
+    const incoming_slice = [_]HostConfig{incoming_host};
+    try mergeHosts(a, &merged_hosts, &incoming_slice);
+
+    for (merged_hosts.items) |*h| {
+        if (!std.ascii.eqlIgnoreCase(h.hostname, canonical)) continue;
+        h.oauth_token = null;
+        if (h.findUserIndex(username)) |u_idx| {
+            h.users.items[u_idx].oauth_token = null;
+            h.users.items[u_idx].refreshable_oauth_token = if (stored_in_keyring)
+                null
+            else
+                try record.dupe(a);
+        }
+    }
+
+    const rendered = formatHostsYaml(a, merged_hosts.items, .plaintext) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StorageFailure,
+    };
+    defer std.crypto.secureZero(u8, rendered);
+    writePrivateFile(config_dir, hosts_filename, rendered) catch return error.StorageFailure;
+    return stored_in_keyring;
+}
+
 /// Store a GitHub token for `(raw_host, username)` into the OS keyring (`gh:<host>`)
 /// and update `<gh_config_dir>/hosts.yml` so both `git` and `gh` share the login.
 ///
-/// When the OS keyring is unavailable (for example on a headless Linux machine
-/// with no Secret Service daemon), falls back to storing `oauth_token` in
-/// `<gh_config_dir>/hosts.yml` (mode `0600`), matching `gh auth login`.
-/// Returns true when stored in both the OS keyring and `hosts.yml`, or false
-/// when persisted in `hosts.yml` only.
+/// Purges any pre-existing refreshable record for `(raw_host, username)` so the
+/// two credential forms never coexist. When the OS keyring is unavailable, falls
+/// back to storing `oauth_token` in `<gh_config_dir>/hosts.yml` (mode `0600`).
 pub fn saveUserCredential(
     gpa: Allocator,
     raw_host: []const u8,
@@ -1766,12 +3563,16 @@ pub fn saveUserCredential(
         return error.StorageFailure;
     }
 
+    var lock = acquireRefreshLock(gpa);
+    defer lock.release();
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
     const canonical = try normalizeHostnameAlloc(a, raw_host);
     const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
     const store = activeSecretStore();
 
     const stored_in_keyring: bool = blk: {
@@ -1787,6 +3588,29 @@ pub fn saveUserCredential(
         };
         break :blk true;
     };
+
+    // Purge any stale refreshable keyring record for this user so both forms
+    // cannot coexist. When falling back to plaintext, also purge any surviving
+    // non-expiring keyring entry so it cannot shadow `hosts.yml`.
+    store.delete(a, refreshable_service, username) catch {};
+    if (!stored_in_keyring) {
+        store.delete(a, service, username) catch {};
+        store.delete(a, service, "") catch {};
+        if (store.get(a, service, username)) |stale| {
+            std.crypto.secureZero(u8, stale);
+            return error.StorageFailure;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    if (store.get(a, refreshable_service, username)) |stale| {
+        std.crypto.secureZero(u8, stale);
+        return error.StorageFailure;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
 
     const config_dir = resolveGhConfigDir(a) orelse return error.NoStorageAccess;
     const local_hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
@@ -1815,6 +3639,7 @@ pub fn saveUserCredential(
         h.oauth_token = if (yaml_token) |tok| try a.dupe(u8, tok) else null;
         if (h.findUserIndex(username)) |u_idx| {
             h.users.items[u_idx].oauth_token = if (yaml_token) |tok| try a.dupe(u8, tok) else null;
+            h.users.items[u_idx].refreshable_oauth_token = null;
         }
     }
 
@@ -1830,10 +3655,11 @@ pub fn saveUserCredential(
 /// Persist a Git credential supplied via `git credential approve` (`keyring git credential store`)
 /// into the OS keyring (`gh:<host>`) and `<gh_config_dir>/hosts.yml`.
 ///
-/// Ignores empty credentials and synthetic `"x-access-token"` usernames (such as
-/// credentials originating from `GH_TOKEN` / `GITHUB_TOKEN` environment variables).
-/// Skips redundant keyring/file writes when the exact token is already stored for
-/// `(raw_host, username)`.
+/// Ignores empty credentials, synthetic `"x-access-token"` usernames, and
+/// accounts already managed by a refreshable credential (`gh:_refreshable:<host>`
+/// or `hosts.yml` `refreshable_oauth_token`) so Git's `credential approve`
+/// (including stale callbacks after a concurrent rotation) can never replace a
+/// refreshable credential with a static short-lived access token.
 pub fn storeGitCredential(
     gpa: Allocator,
     raw_host: []const u8,
@@ -1853,28 +3679,45 @@ pub fn storeGitCredential(
 
     const canonical = try normalizeHostnameAlloc(a, raw_host);
     const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
     const store = activeSecretStore();
 
-    if (isCredentialAlreadyStored(a, store, canonical, service, username, token)) {
-        return;
+    {
+        var lock = acquireRefreshLock(gpa);
+        defer lock.release();
+        if (isCredentialAlreadyStoredOrRefreshable(a, store, canonical, service, refreshable_service, username, token)) {
+            return;
+        }
     }
 
     _ = try saveUserCredential(gpa, canonical, username, token);
 }
 
-fn isCredentialAlreadyStored(
+fn isCredentialAlreadyStoredOrRefreshable(
     a: Allocator,
     store: SecretStore,
     canonical_host: []const u8,
     service: []const u8,
+    refreshable_service: []const u8,
     username: []const u8,
     token: []const u8,
 ) bool {
+    // Never overwrite a managed refreshable keyring record from Git's `store` callback.
+    if (store.get(a, refreshable_service, username)) |raw| {
+        defer std.crypto.secureZero(u8, raw);
+        if (parseRefreshableJson(a, raw)) |rec| {
+            std.crypto.secureZero(u8, @constCast(rec.access_token));
+            std.crypto.secureZero(u8, @constCast(rec.refresh_token));
+            return true;
+        } else |_| {}
+    } else |_| {}
+
     const config_dir = resolveGhConfigDir(a) orelse return false;
     const local_hosts_path = std.fs.path.join(a, &.{ config_dir, hosts_filename }) catch return false;
     const existing_yaml = readFileIfExists(a, local_hosts_path) orelse return false;
     defer std.crypto.secureZero(u8, existing_yaml);
     const hosts = parseHostsYaml(a, existing_yaml) catch return false;
+    defer zeroHostsSecrets(hosts.items);
 
     for (hosts.items) |h| {
         if (!std.ascii.eqlIgnoreCase(h.hostname, canonical_host)) continue;
@@ -1882,10 +3725,17 @@ fn isCredentialAlreadyStored(
         const active = h.active_user orelse return false;
         const is_active = std.mem.eql(u8, active, username);
 
+        // Never overwrite a managed plaintext refreshable record from Git's `store` callback.
+        if (h.users.items[user_idx].refreshable_oauth_token != null) {
+            return true;
+        }
+
         if (store.get(a, service, username)) |stored_user_tok| {
+            defer std.crypto.secureZero(u8, stored_user_tok);
             if (!std.mem.eql(u8, stored_user_tok, token)) return false;
             if (is_active) {
                 const mirror_tok = store.get(a, service, "") catch return false;
+                defer std.crypto.secureZero(u8, mirror_tok);
                 if (!std.mem.eql(u8, mirror_tok, token)) return false;
             }
             return true;
@@ -1905,15 +3755,41 @@ fn isCredentialAlreadyStored(
     return false;
 }
 
-/// Remove a stored GitHub token for `raw_host` (called on `git credential erase`).
+/// Remove a stored GitHub token for `raw_host` on `git credential erase`.
+/// When `rejected_password` is provided and the target account holds a managed
+/// refreshable credential whose current `access_token` differs (meaning a
+/// concurrent refresh already rotated past the rejected token), leaves the
+/// newer refreshable credential intact.
+pub fn eraseGitCredential(
+    gpa: Allocator,
+    raw_host: []const u8,
+    requested_username: ?[]const u8,
+    rejected_password: ?[]const u8,
+) AuthError!bool {
+    return eraseStoredCredentialInternal(gpa, raw_host, requested_username, rejected_password);
+}
+
+/// Remove a stored GitHub token (both legacy and refreshable) for `raw_host`.
 /// When `requested_username` is provided, only that user's token is erased;
-/// otherwise the active user's token on `raw_host` is erased.
+/// otherwise the active user's token is erased.
 pub fn eraseStoredCredential(
     gpa: Allocator,
     raw_host: []const u8,
     requested_username: ?[]const u8,
 ) AuthError!bool {
+    return eraseStoredCredentialInternal(gpa, raw_host, requested_username, null);
+}
+
+fn eraseStoredCredentialInternal(
+    gpa: Allocator,
+    raw_host: []const u8,
+    requested_username: ?[]const u8,
+    expected_refreshable_access_token: ?[]const u8,
+) AuthError!bool {
     if (isStorageDisabled()) return error.NoStorageAccess;
+
+    var lock = acquireRefreshLock(gpa);
+    defer lock.release();
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1921,6 +3797,7 @@ pub fn eraseStoredCredential(
 
     const canonical = try normalizeHostnameAlloc(a, raw_host);
     const service = try keyringServiceName(a, canonical);
+    const refreshable_service = try refreshableKeyringServiceName(a, canonical);
     const store = activeSecretStore();
 
     const specific_user = if (requested_username) |u| blk: {
@@ -1937,15 +3814,53 @@ pub fn eraseStoredCredential(
         if (readFileIfExists(a, local_hosts_path)) |existing_yaml| {
             defer std.crypto.secureZero(u8, existing_yaml);
             const hosts = try parseHostsYaml(a, existing_yaml);
+            defer zeroHostsSecrets(hosts.items);
+            for (hosts.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.hostname, canonical)) {
+                    active_user_for_host = h.active_user;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Compare-and-erase guard for refreshable credentials when Git passes the
+    // rejected password: if a concurrent refresh already rotated to a newer
+    // access token, do not wipe the fresh refreshable record.
+    const target_user = specific_user orelse active_user_for_host;
+    if (expected_refreshable_access_token) |rejected_raw| {
+        const rejected = std.mem.trim(u8, rejected_raw, " \t\r\n");
+        if (rejected.len > 0) {
+            if (target_user) |tu| {
+                if (readRefreshableRecordForUser(a, store, canonical, tu, true) catch null) |loaded| {
+                    defer loaded.deinit(a);
+                    if (!std.mem.eql(u8, loaded.record.access_token, rejected)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    if (resolveGhConfigDir(a)) |config_dir| {
+        const local_hosts_path = try std.fs.path.join(a, &.{ config_dir, hosts_filename });
+        if (readFileIfExists(a, local_hosts_path)) |existing_yaml| {
+            defer std.crypto.secureZero(u8, existing_yaml);
+            const hosts = try parseHostsYaml(a, existing_yaml);
+            defer zeroHostsSecrets(hosts.items);
             var yaml_dirty = false;
             for (hosts.items) |*h| {
                 if (!std.ascii.eqlIgnoreCase(h.hostname, canonical)) continue;
-                active_user_for_host = h.active_user;
                 const target_u = specific_user orelse h.active_user;
                 if (target_u) |tu| {
                     for (h.users.items) |*u| {
-                        if (std.ascii.eqlIgnoreCase(u.username, tu) and u.oauth_token != null) {
+                        if (!std.ascii.eqlIgnoreCase(u.username, tu)) continue;
+                        if (u.oauth_token != null) {
                             u.oauth_token = null;
+                            yaml_dirty = true;
+                        }
+                        if (u.refreshable_oauth_token != null) {
+                            u.refreshable_oauth_token = null;
                             yaml_dirty = true;
                         }
                     }
@@ -1974,12 +3889,24 @@ pub fn eraseStoredCredential(
             error.OutOfMemory => return error.OutOfMemory,
             else => {},
         }
+        if (store.delete(a, refreshable_service, tu)) |_| {
+            removed = true;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
         if (active_user_for_host == null or std.ascii.eqlIgnoreCase(active_user_for_host.?, tu)) {
             store.delete(a, service, "") catch {};
         }
     } else {
         if (active_user_for_host) |active| {
             if (store.delete(a, service, active)) |_| {
+                removed = true;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+            if (store.delete(a, refreshable_service, active)) |_| {
                 removed = true;
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2122,7 +4049,20 @@ pub fn getOrLoginRegistryCredential(
         return cred;
     }
 
-    if (try lookupStoredCredential(gpa, canonical, requested_username)) |cred| {
+    const maybe_stored: ?GitCredential = lookupStoredCredential(gpa, canonical, requested_username) catch |err| switch (err) {
+        error.RefreshTokenExpired => blk: {
+            if (!can_interact) return error.RefreshTokenExpired;
+            stderr.print(
+                "[keyring gh] Stored refresh token for {s} has expired; re-authenticating...\n",
+                .{canonical},
+            ) catch {};
+            stderr.flush() catch {};
+            break :blk null;
+        },
+        else => return err,
+    };
+
+    if (maybe_stored) |cred| {
         const scope_status = checkTokenPackageScopes(gpa, canonical, cred.token, can_interact) catch |err| {
             cred.deinit(gpa);
             return err;
@@ -2233,7 +4173,7 @@ fn isNonInteractiveForGh(gpa: Allocator) bool {
     return false;
 }
 
-/// Parse CLI arguments for `keyring gh login [-h|--hostname <host>] [--scopes <scopes>] [--web|--device]`.
+/// Parse CLI arguments for `keyring gh login [-h|--hostname <host>] [-s|--scopes <scopes>] [-w|--web|--device] [--expiring]`.
 pub fn parseLoginArgs(args: []const []const u8) ?LoginOptions {
     var opts: LoginOptions = .{};
     var saw_web = false;
@@ -2257,6 +4197,9 @@ pub fn parseLoginArgs(args: []const []const u8) ?LoginOptions {
         } else if (std.mem.eql(u8, arg, "--device")) {
             saw_device = true;
             opts.mode = .device;
+            i += 1;
+        } else if (std.mem.eql(u8, arg, "--expiring")) {
+            opts.expiring = true;
             i += 1;
         } else {
             return null;
@@ -2290,14 +4233,30 @@ pub fn runLogin(
     defer gpa.free(canonical);
 
     const storage_desc = if (cred.stored_in_keyring) "stored in keyring and hosts.yml" else "stored in hosts.yml";
-    try stdout.print("Logged in to {s} as {s} ({s})\n", .{ canonical, cred.username, storage_desc });
+    if (cred.refreshable) {
+        if (cred.expires_at) |exp| {
+            var iso_buf: [32]u8 = undefined;
+            try stdout.print(
+                "Logged in to {s} as {s} (refreshable, expires {s}; {s})\n",
+                .{ canonical, cred.username, formatRfc3339Utc(exp, &iso_buf), storage_desc },
+            );
+        } else {
+            try stdout.print(
+                "Logged in to {s} as {s} (refreshable; {s})\n",
+                .{ canonical, cred.username, storage_desc },
+            );
+        }
+    } else {
+        try stdout.print("Logged in to {s} as {s} ({s})\n", .{ canonical, cred.username, storage_desc });
+    }
     try stdout.flush();
     return 0;
 }
 
 /// Authenticate to a GitHub host (`github.com`, `<tenant>.ghe.com`, or GHES)
 /// via loopback browser OAuth (or device-code flow), resolve the authenticated
-/// user via `<api_base_url>/user`, and persist the token into `gh:<host>` and
+/// user via `<api_base_url>/user`, and persist the credential into `gh:<host>`
+/// (or `gh:_refreshable:<host>` when the host returns a refresh token) and
 /// `<gh_config_dir>/hosts.yml`.
 pub fn loginOAuth(
     gpa: Allocator,
@@ -2315,13 +4274,19 @@ pub fn loginOAuth(
 
     const client_secret = getEnvVarOwned(gpa, "KEYRING_GH_CLIENT_SECRET") orelse
         try gpa.dupe(u8, default_oauth_client_secret);
-    defer gpa.free(client_secret);
+    defer {
+        std.crypto.secureZero(u8, client_secret);
+        gpa.free(client_secret);
+    }
 
-    const normalized_scopes = try normalizeScopesAlloc(gpa, opts.scopes);
+    const normalized_scopes = try normalizeScopesAlloc(gpa, opts.scopes, opts.expiring);
     defer gpa.free(normalized_scopes);
 
+    // Anchor expiring token lifetimes before starting the OAuth flow so derived
+    // expiry is never later than the server's issuance time.
+    const requested_at = nowUtcSeconds();
     const can_open_browser = canOpenBrowserForOAuth(gpa);
-    const token = switch (opts.mode) {
+    var oauth_res = switch (opts.mode) {
         .device => try deviceCodeOAuthFlow(gpa, endpoints, client_id, normalized_scopes, can_open_browser, stderr),
         .web => try webAppOAuthFlow(gpa, endpoints, client_id, client_secret, normalized_scopes, false, stderr),
         .auto => if (can_open_browser)
@@ -2329,27 +4294,70 @@ pub fn loginOAuth(
         else
             try deviceCodeOAuthFlow(gpa, endpoints, client_id, normalized_scopes, false, stderr),
     };
-    errdefer gpa.free(token);
+    defer oauth_res.deinit(gpa);
 
-    const username = try fetchAuthenticatedUser(gpa, endpoints.api_base_url, token);
+    const username = try fetchAuthenticatedUser(gpa, endpoints.api_base_url, oauth_res.access_token);
     errdefer gpa.free(username);
 
-    const stored_in_keyring = try saveUserCredential(gpa, endpoints.canonical_host, username, token);
+    const owned_token = try gpa.dupe(u8, oauth_res.access_token);
+    errdefer {
+        std.crypto.secureZero(u8, owned_token);
+        gpa.free(owned_token);
+    }
+
+    if (oauth_res.refresh_token) |rt| {
+        if (rt.len > 0) {
+            const expires_in = oauth_res.expires_in;
+            const rt_expires_in = oauth_res.refresh_token_expires_in;
+            const expires_at: ?i64 = if (expires_in) |v| (if (v > 0) requested_at +| v else null) else null;
+            const rt_expires_at: ?i64 = if (rt_expires_in) |v| (if (v > 0) requested_at +| v else null) else null;
+
+            const record: RefreshableTokenRecord = .{
+                .access_token = oauth_res.access_token,
+                .refresh_token = rt,
+                .expires_in = if (expires_in) |v| (if (v > 0) v else null) else null,
+                .refresh_token_expires_in = if (rt_expires_in) |v| (if (v > 0) v else null) else null,
+                .expires_at = expires_at,
+                .refresh_token_expires_at = rt_expires_at,
+            };
+            const stored_in_keyring = try saveRefreshableUserCredential(gpa, endpoints.canonical_host, username, record);
+            return .{
+                .username = username,
+                .token = owned_token,
+                .stored_in_keyring = stored_in_keyring,
+                .refreshable = true,
+                .expires_at = expires_at,
+                .refresh_token_expires_at = rt_expires_at,
+            };
+        }
+    }
+
+    if (opts.expiring) {
+        stderr.print(
+            "keyring: gh login: warning: {s} did not issue an expiring refreshable token\n",
+            .{endpoints.canonical_host},
+        ) catch {};
+        stderr.flush() catch {};
+    }
+
+    const stored_in_keyring = try saveUserCredential(gpa, endpoints.canonical_host, username, owned_token);
 
     return .{
         .username = username,
-        .token = token,
+        .token = owned_token,
         .stored_in_keyring = stored_in_keyring,
     };
 }
 
-fn normalizeScopesAlloc(gpa: Allocator, raw_scopes: []const u8) AuthError![]u8 {
+fn normalizeScopesAlloc(gpa: Allocator, raw_scopes: []const u8, include_offline_access: bool) AuthError![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(gpa);
 
     var it = std.mem.tokenizeAny(u8, raw_scopes, " ,\t\r\n");
     var first = true;
+    var has_offline = false;
     while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "offline_access")) has_offline = true;
         if (!first) try out.append(gpa, ' ');
         first = false;
         try out.appendSlice(gpa, part);
@@ -2357,15 +4365,61 @@ fn normalizeScopesAlloc(gpa: Allocator, raw_scopes: []const u8) AuthError![]u8 {
     if (out.items.len == 0) {
         try out.appendSlice(gpa, default_oauth_scopes);
     }
+    if (include_offline_access and !has_offline) {
+        try out.appendSlice(gpa, " offline_access");
+    }
     return out.toOwnedSlice(gpa);
 }
 
 const OAuthTokenResponse = struct {
     access_token: ?[]const u8 = null,
+    refresh_token: ?[]const u8 = null,
+    expires_in: ?i64 = null,
+    refresh_token_expires_in: ?i64 = null,
     @"error": ?[]const u8 = null,
     error_description: ?[]const u8 = null,
     interval: ?u32 = null,
 };
+
+const OAuthTokenResult = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8 = null,
+    expires_in: ?i64 = null,
+    refresh_token_expires_in: ?i64 = null,
+
+    fn deinit(self: *OAuthTokenResult, gpa: Allocator) void {
+        std.crypto.secureZero(u8, self.access_token);
+        gpa.free(self.access_token);
+        if (self.refresh_token) |rt| {
+            std.crypto.secureZero(u8, rt);
+            gpa.free(rt);
+        }
+    }
+};
+
+fn oauthTokenResultFromResponse(gpa: Allocator, resp: OAuthTokenResponse) AuthError!OAuthTokenResult {
+    const access_token = resp.access_token orelse return error.AuthenticationFailed;
+    if (access_token.len == 0 or hasYamlControlChars(access_token)) return error.AuthenticationFailed;
+
+    const at = try gpa.dupe(u8, access_token);
+    errdefer {
+        std.crypto.secureZero(u8, at);
+        gpa.free(at);
+    }
+
+    const rt: ?[]u8 = if (resp.refresh_token) |raw_rt| blk: {
+        if (raw_rt.len == 0) break :blk null;
+        if (hasYamlControlChars(raw_rt)) return error.AuthenticationFailed;
+        break :blk try gpa.dupe(u8, raw_rt);
+    } else null;
+
+    return .{
+        .access_token = at,
+        .refresh_token = rt,
+        .expires_in = if (resp.expires_in) |v| (if (v > 0) v else null) else null,
+        .refresh_token_expires_in = if (resp.refresh_token_expires_in) |v| (if (v > 0) v else null) else null,
+    };
+}
 
 const DeviceCodeResponse = struct {
     device_code: ?[]const u8 = null,
@@ -2395,7 +4449,7 @@ fn webAppOAuthFlow(
     scopes: []const u8,
     fallback_to_device: bool,
     stderr: *Io.Writer,
-) AuthError![]u8 {
+) AuthError!OAuthTokenResult {
     const io = Io.Threaded.global_single_threaded.io();
     var address: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
     var server = Io.net.IpAddress.listen(&address, io, .{ .reuse_address = true }) catch {
@@ -2458,7 +4512,10 @@ fn webAppOAuthFlow(
     defer gpa.free(token_url);
 
     var body = Io.Writer.Allocating.init(gpa);
-    defer body.deinit();
+    defer {
+        std.crypto.secureZero(u8, body.written());
+        body.deinit();
+    }
     try writeFormField(&body.writer, "client_id", client_id, true);
     try writeFormField(&body.writer, "client_secret", client_secret, false);
     try writeFormField(&body.writer, "code", code, false);
@@ -2466,15 +4523,16 @@ fn webAppOAuthFlow(
     try writeFormField(&body.writer, "state", state, false);
 
     const raw_json = try activeHttpTransport().postFormJson(gpa, token_url, body.written());
-    defer gpa.free(raw_json);
+    defer {
+        std.crypto.secureZero(u8, raw_json);
+        gpa.free(raw_json);
+    }
 
     var parsed = std.json.parseFromSlice(OAuthTokenResponse, gpa, raw_json, .{ .ignore_unknown_fields = true }) catch
         return error.AuthenticationFailed;
     defer parsed.deinit();
 
-    const access_token = parsed.value.access_token orelse return error.AuthenticationFailed;
-    if (access_token.len == 0) return error.AuthenticationFailed;
-    return gpa.dupe(u8, access_token);
+    return oauthTokenResultFromResponse(gpa, parsed.value);
 }
 
 fn deviceCodeOAuthFlow(
@@ -2484,7 +4542,7 @@ fn deviceCodeOAuthFlow(
     scopes: []const u8,
     try_open_browser: bool,
     stderr: *Io.Writer,
-) AuthError![]u8 {
+) AuthError!OAuthTokenResult {
     const device_url = try std.fmt.allocPrint(gpa, "{s}/login/device/code", .{endpoints.oauth_base_url});
     defer gpa.free(device_url);
 
@@ -2537,14 +4595,17 @@ fn deviceCodeOAuthFlow(
         elapsed_sec +|= interval_sec;
 
         const poll_json = try activeHttpTransport().postFormJson(gpa, token_url, poll_body.written());
-        defer gpa.free(poll_json);
+        defer {
+            std.crypto.secureZero(u8, poll_json);
+            gpa.free(poll_json);
+        }
 
         var poll_parsed = std.json.parseFromSlice(OAuthTokenResponse, gpa, poll_json, .{ .ignore_unknown_fields = true }) catch
             return error.AuthenticationFailed;
         defer poll_parsed.deinit();
 
         if (poll_parsed.value.access_token) |tok| {
-            if (tok.len > 0) return gpa.dupe(u8, tok);
+            if (tok.len > 0) return oauthTokenResultFromResponse(gpa, poll_parsed.value);
         }
 
         const err_code = poll_parsed.value.@"error" orelse return error.AuthenticationFailed;
@@ -2620,6 +4681,9 @@ fn openBrowserForOAuth(gpa: Allocator, stderr: *Io.Writer, url: []const u8) Auth
     if (browser_open_override) |override_fn| {
         return override_fn(gpa, stderr, url);
     }
+    if (builtin.is_test) {
+        return error.NoStorageAccess;
+    }
     ado.openBrowserWithEnv(gpa, stderr, url, getEnvVarOwned, true) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.NoStorageAccess,
@@ -2659,15 +4723,25 @@ fn livePostFormJson(gpa: Allocator, url: []const u8, form_body: []const u8) Auth
         .redirect_behavior = .not_allowed,
         .response_writer = &response.writer,
     }) catch {
+        std.crypto.secureZero(u8, response.written());
         response.deinit();
         return error.NetworkFailure;
     };
 
-    if (result.status.class() != .success) {
+    if (result.status.class() == .server_error or result.status == .too_many_requests) {
+        std.crypto.secureZero(u8, response.written());
+        response.deinit();
+        return error.NetworkFailure;
+    }
+    // Preserve HTTP 400 JSON bodies so OAuth token callers can classify
+    // RFC 6749 error codes such as `invalid_grant` and `bad_refresh_token`.
+    if (result.status.class() != .success and result.status != .bad_request) {
+        std.crypto.secureZero(u8, response.written());
         response.deinit();
         return error.AuthenticationFailed;
     }
     return response.toOwnedSlice() catch {
+        std.crypto.secureZero(u8, response.written());
         response.deinit();
         return error.OutOfMemory;
     };
@@ -2925,23 +4999,71 @@ pub fn diagnoseHosts(gpa: Allocator, stdout: *Io.Writer) !void {
 
     try stdout.print("gh hosts.yml: {s} ({d} host(s))\n", .{ hosts_path, hosts.items.len });
     const store = activeSecretStore();
+    const now = nowUtcSeconds();
     for (hosts.items) |h| {
+        const canonical = normalizeHostnameAlloc(a, h.hostname) catch h.hostname;
         const service = try keyringServiceName(a, h.hostname);
+        const ref_service = try refreshableKeyringServiceName(a, h.hostname);
         const active = h.active_user orelse "<none>";
-        const has_token = if (h.active_user) |au| blk: {
+
+        if (h.active_user) |au| {
             var user_tok: ?[]const u8 = null;
-            if (h.findUserIndex(au)) |idx| user_tok = h.users.items[idx].oauth_token;
-            if (resolveUserToken(a, store, service, au, true, user_tok, h.oauth_token)) |tok| {
-                a.free(tok);
-                break :blk true;
-            } else |_| {
-                break :blk false;
+            var user_ref: ?RefreshableTokenRecord = null;
+            if (h.findUserIndex(au)) |idx| {
+                user_tok = h.users.items[idx].oauth_token;
+                user_ref = h.users.items[idx].refreshable_oauth_token;
             }
-        } else false;
-        try stdout.print(
-            "gh host {s}: active user {s} (token: {s})\n",
-            .{ h.hostname, active, if (has_token) "present" else "missing" },
-        );
+            if (resolveUserCredential(
+                a,
+                store,
+                canonical,
+                service,
+                ref_service,
+                au,
+                true,
+                user_tok,
+                user_ref,
+                h.oauth_token,
+                true,
+                .none,
+            )) |maybe_res| {
+                if (maybe_res) |res| {
+                    defer res.deinit(a);
+                    if (res.refreshable) {
+                        if (res.expires_at) |exp| {
+                            var iso_buf: [32]u8 = undefined;
+                            const iso = formatRfc3339Utc(exp, &iso_buf);
+                            if (now >= exp) {
+                                try stdout.print(
+                                    "gh host {s}: active user {s} (token: refreshable, expired at {s})\n",
+                                    .{ h.hostname, active, iso },
+                                );
+                            } else {
+                                try stdout.print(
+                                    "gh host {s}: active user {s} (token: refreshable, expires {s})\n",
+                                    .{ h.hostname, active, iso },
+                                );
+                            }
+                        } else {
+                            try stdout.print(
+                                "gh host {s}: active user {s} (token: refreshable)\n",
+                                .{ h.hostname, active },
+                            );
+                        }
+                        continue;
+                    }
+                    try stdout.print("gh host {s}: active user {s} (token: present)\n", .{ h.hostname, active });
+                    continue;
+                }
+            } else |err| switch (err) {
+                error.Locked => {
+                    try stdout.print("gh host {s}: active user {s} (token: locked)\n", .{ h.hostname, active });
+                    continue;
+                },
+                else => {},
+            }
+        }
+        try stdout.print("gh host {s}: active user {s} (token: missing)\n", .{ h.hostname, active });
     }
 }
 
@@ -4266,4 +6388,697 @@ test "liveGetJsonWithToken and livePostFormJson reject HTTP 302 redirects" {
 
     try std.testing.expectError(error.NetworkFailure, liveGetJsonWithToken(gpa, url, "gho_secret"));
     try std.testing.expectError(error.NetworkFailure, livePostFormJson(gpa, url, "client_id=abc"));
+}
+
+test "parseRfc3339EpochSeconds, formatRfc3339Utc, and refreshable JSON codecs round-trip" {
+    const gpa = std.testing.allocator;
+
+    // 1. RFC 3339 parsing & formatting across UTC, fractional nanos, timezone offsets, and leap days.
+    try std.testing.expectEqual(@as(?i64, 0), parseRfc3339EpochSeconds("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, 1797810609), parseRfc3339EpochSeconds("2026-12-20T23:50:09Z"));
+    try std.testing.expectEqual(@as(?i64, 1797810609), parseRfc3339EpochSeconds("2026-12-20T23:50:09.987654321Z"));
+    try std.testing.expectEqual(@as(?i64, 1797810609), parseRfc3339EpochSeconds("2026-12-20T17:50:09-06:00"));
+    try std.testing.expectEqual(@as(?i64, 1797810609), parseRfc3339EpochSeconds("2026-12-21T01:50:09+02:00"));
+    try std.testing.expect(parseRfc3339EpochSeconds("2024-02-29T12:00:00Z") != null);
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339EpochSeconds("2026-02-29T12:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339EpochSeconds("not-a-timestamp"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339EpochSeconds("2026-12-20T23:50:09"));
+
+    var iso_buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("2026-12-20T23:50:09Z", formatRfc3339Utc(1797810609, &iso_buf));
+
+    // 2. Refreshable JSON encode/decode matching `gh`'s `refreshableTokenRecord`.
+    const orig: RefreshableTokenRecord = .{
+        .access_token = "gho_access_1",
+        .refresh_token = "ghr_refresh_1",
+        .expires_in = 28800,
+        .refresh_token_expires_in = 15897600,
+        .expires_at = 1797810609,
+        .refresh_token_expires_at = 1813506609,
+    };
+    const json = try formatRefreshableJson(gpa, orig);
+    defer gpa.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"access_token\":\"gho_access_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"refresh_token\":\"ghr_refresh_1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"expires_at\":\"2026-12-20T23:50:09Z\"") != null);
+
+    const decoded = try parseRefreshableJson(gpa, json);
+    defer decoded.deinit(gpa);
+    try std.testing.expectEqualStrings("gho_access_1", decoded.access_token);
+    try std.testing.expectEqualStrings("ghr_refresh_1", decoded.refresh_token);
+    try std.testing.expectEqual(@as(?i64, 28800), decoded.expires_in);
+    try std.testing.expectEqual(@as(?i64, 15897600), decoded.refresh_token_expires_in);
+    try std.testing.expectEqual(@as(?i64, 1797810609), decoded.expires_at);
+    try std.testing.expectEqual(@as(?i64, 1813506609), decoded.refresh_token_expires_at);
+
+    try std.testing.expectError(error.InvalidRefreshableRecord, parseRefreshableJson(gpa, "{\"access_token\":\"gho_only\"}"));
+    try std.testing.expectError(error.InvalidRefreshableRecord, parseRefreshableJson(gpa, "not-json"));
+}
+
+test "parseHostsYaml and formatHostsYaml round-trip nested refreshable_oauth_token and omit host oauth_token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const yaml_in =
+        \\example.ghe.com:
+        \\    git_protocol: https
+        \\    users:
+        \\        alice:
+        \\            refreshable_oauth_token:
+        \\                access_token: gho_ent_access
+        \\                refresh_token: ghr_ent_refresh
+        \\                expires_in: 28800
+        \\                expires_at: 2026-12-20T23:50:09Z
+        \\                refresh_token_expires_in: 15897600
+        \\                refresh_token_expires_at: 2027-06-20T15:50:09Z
+        \\        backup:
+        \\            oauth_token: gho_backup_static
+        \\    user: alice
+        \\
+    ;
+    const parsed = try parseHostsYaml(a, yaml_in);
+    try std.testing.expectEqual(@as(usize, 1), parsed.items.len);
+    const host = parsed.items[0];
+    try std.testing.expectEqualStrings("example.ghe.com", host.hostname);
+    try std.testing.expectEqual(@as(usize, 2), host.users.items.len);
+    const rec = host.users.items[0].refreshable_oauth_token.?;
+    try std.testing.expectEqualStrings("gho_ent_access", rec.access_token);
+    try std.testing.expectEqualStrings("ghr_ent_refresh", rec.refresh_token);
+    try std.testing.expectEqual(@as(?i64, 28800), rec.expires_in);
+    try std.testing.expectEqual(@as(?i64, 1797810609), rec.expires_at);
+    try std.testing.expectEqualStrings("gho_backup_static", host.users.items[1].oauth_token.?);
+
+    const plaintext = try formatHostsYaml(a, parsed.items, .plaintext);
+    try std.testing.expect(std.mem.indexOf(u8, plaintext, "refreshable_oauth_token:\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plaintext, "access_token: gho_ent_access\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plaintext, "refresh_token: ghr_ent_refresh\n") != null);
+    // Active user is refreshable -> no host-level `    oauth_token:`.
+    try std.testing.expect(std.mem.indexOf(u8, plaintext, "\n    oauth_token:") == null);
+
+    const keyring_only = try formatHostsYaml(a, parsed.items, .keyring);
+    try std.testing.expect(std.mem.indexOf(u8, keyring_only, "refreshable_oauth_token") == null);
+    try std.testing.expect(std.mem.indexOf(u8, keyring_only, "gho_ent_access") == null);
+    try std.testing.expect(std.mem.indexOf(u8, keyring_only, "gho_backup_static") == null);
+}
+
+test "saveRefreshableUserCredential enforces mutual exclusivity, storeGitCredential preserves refreshable slot, and erase clears both" {
+    const gpa = std.testing.allocator;
+    FakeStore.reset(gpa);
+    defer FakeStore.reset(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io.Threaded.global_single_threaded.io();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const config_dir = try std.fs.path.join(gpa, &.{ root, "gh-cfg" });
+    defer gpa.free(config_dir);
+    const state_dir = try std.fs.path.join(gpa, &.{ root, "gh-state" });
+    defer gpa.free(state_dir);
+
+    setTestOverrides(FakeStore.store, config_dir);
+    defer setTestOverrides(null, null);
+    setRefreshTestOverrides(state_dir, struct {
+        fn now() i64 {
+            return 1797800000;
+        }
+    }.now, null);
+
+    // 1. Seed a legacy non-expiring credential, then save a refreshable credential -> legacy slots purged!
+    try std.testing.expect(try saveUserCredential(gpa, "example.ghe.com", "alice", "gho_old_legacy"));
+    const saved_ref = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_ref_at_1",
+        .refresh_token = "ghr_ref_rt_1",
+        .expires_in = 28800,
+        .expires_at = 1797828800,
+    });
+    try std.testing.expect(saved_ref);
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", "alice"));
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", ""));
+    const raw_ref = try FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice");
+    defer gpa.free(raw_ref);
+    try std.testing.expect(std.mem.indexOf(u8, raw_ref, "ghr_ref_rt_1") != null);
+
+    // 2. `storeGitCredential` receiving either the matching OR an older stale access token MUST preserve `gh:_refreshable:<host>`!
+    try storeGitCredential(gpa, "example.ghe.com", "alice", "gho_ref_at_1");
+    try storeGitCredential(gpa, "example.ghe.com", "alice", "gho_stale_pre_rotation");
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", "alice"));
+    const still_ref = try FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice");
+    defer gpa.free(still_ref);
+    try std.testing.expect(std.mem.indexOf(u8, still_ref, "ghr_ref_rt_1") != null);
+
+    // 2b. `eraseGitCredential` with a stale rejected password leaves the newer refreshable record intact.
+    try std.testing.expect(!try eraseGitCredential(gpa, "example.ghe.com", "alice", "gho_stale_pre_rotation"));
+    const still_ref2 = try FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice");
+    defer gpa.free(still_ref2);
+    try std.testing.expect(std.mem.indexOf(u8, still_ref2, "ghr_ref_rt_1") != null);
+
+    // 3. Saving a non-expiring credential purges `gh:_refreshable:<host>` so both forms never coexist.
+    try std.testing.expect(try saveUserCredential(gpa, "example.ghe.com", "alice", "gho_new_static"));
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice"));
+
+    // 4. Saving refreshable again and calling `eraseStoredCredential` removes `gh:_refreshable:<host>`.
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_ref_at_2",
+        .refresh_token = "ghr_ref_rt_2",
+        .expires_in = 28800,
+        .expires_at = 1797828800,
+    });
+    try std.testing.expect(try eraseStoredCredential(gpa, "example.ghe.com", null));
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice"));
+}
+
+test "refreshable lookup auto-refreshes within leeway, handles peer rotation, lock timeout, RFC 6749 retention, and bad_refresh_token" {
+    const gpa = std.testing.allocator;
+    FakeStore.reset(gpa);
+    defer FakeStore.reset(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io.Threaded.global_single_threaded.io();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const config_dir = try std.fs.path.join(gpa, &.{ root, "gh-cfg" });
+    defer gpa.free(config_dir);
+    const state_dir = try std.fs.path.join(gpa, &.{ root, "gh-state" });
+    defer gpa.free(state_dir);
+
+    const MockRefresh = struct {
+        var now_ts: i64 = 1797800000;
+        var post_calls: usize = 0;
+        var mode: enum { rotate, omit_rt, bad_rt, net_fail, bad_rt_peer_rotated } = .rotate;
+        var lock_outcome: RefreshLockOutcome = .acquired;
+        var peer_refresh_on_lock: bool = false;
+
+        fn nowFn() i64 {
+            return now_ts;
+        }
+
+        fn lockFn(_: []const u8) RefreshLockOutcome {
+            if (peer_refresh_on_lock) {
+                peer_refresh_on_lock = false;
+                const fresh_json =
+                    "{\"access_token\":\"gho_peer_refreshed\",\"refresh_token\":\"ghr_peer_rt\",\"expires_in\":28800,\"expires_at\":\"2026-12-21T08:00:00Z\"}";
+                FakeStore.set(gpa, "gh:_refreshable:example.ghe.com", "alice", fresh_json) catch {};
+            }
+            return lock_outcome;
+        }
+
+        fn postFormJson(alloc: Allocator, url: []const u8, body: []const u8) AuthError![]u8 {
+            post_calls += 1;
+            if (!std.mem.eql(u8, "https://example.ghe.com/login/oauth/access_token", url)) return error.AuthenticationFailed;
+            if (std.mem.indexOf(u8, body, "grant_type=refresh_token") == null) return error.AuthenticationFailed;
+            return switch (mode) {
+                .rotate => alloc.dupe(
+                    u8,
+                    "{\"access_token\":\"gho_rotated_2\",\"refresh_token\":\"ghr_rotated_2\",\"expires_in\":28800,\"refresh_token_expires_in\":15897600}",
+                ),
+                .omit_rt => alloc.dupe(
+                    u8,
+                    "{\"access_token\":\"gho_rotated_3\",\"expires_in\":28800}",
+                ),
+                .bad_rt => alloc.dupe(
+                    u8,
+                    "{\"error\":\"bad_refresh_token\",\"error_description\":\"The refresh token passed is incorrect or expired.\"}",
+                ),
+                .bad_rt_peer_rotated => blk: {
+                    const peer_json =
+                        "{\"access_token\":\"gho_peer_won_race\",\"refresh_token\":\"ghr_peer_won_rt\",\"expires_in\":28800,\"expires_at\":\"2026-12-21T08:00:00Z\"}";
+                    FakeStore.set(gpa, "gh:_refreshable:example.ghe.com", "alice", peer_json) catch {};
+                    break :blk alloc.dupe(u8, "{\"error\":\"invalid_grant\"}");
+                },
+                .net_fail => error.NetworkFailure,
+            };
+        }
+
+        fn getJsonWithToken(_: Allocator, _: []const u8, _: []const u8) AuthError![]u8 {
+            return error.AuthenticationFailed;
+        }
+    };
+
+    setTestOverrides(FakeStore.store, config_dir);
+    defer setTestOverrides(null, null);
+    setRefreshTestOverrides(state_dir, MockRefresh.nowFn, MockRefresh.lockFn);
+    setHttpTransportTestOverride(.{
+        .postFormJson = MockRefresh.postFormJson,
+        .getJsonWithToken = MockRefresh.getJsonWithToken,
+    });
+    defer setHttpTransportTestOverride(null);
+
+    // Seed two users so we can verify bad_refresh_token only deletes the target user.
+    _ = try saveUserCredential(gpa, "example.ghe.com", "otheruser", "gho_other_keep");
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_initial_1",
+        .refresh_token = "ghr_initial_1",
+        .expires_in = 28800,
+        .expires_at = MockRefresh.now_ts + 3600, // 1h remaining (> 10m leeway)
+    });
+
+    // 1. Fresh token (>10m left) -> 0 HTTP calls.
+    MockRefresh.post_calls = 0;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expect(cred.refreshable);
+        try std.testing.expectEqualStrings("gho_initial_1", cred.token);
+        try std.testing.expectEqual(@as(usize, 0), MockRefresh.post_calls);
+    }
+
+    // 2. Inside 10m leeway, peer already refreshed while waiting on lock -> 0 HTTP calls!
+    MockRefresh.now_ts += 3600 - 300; // 5m remaining
+    MockRefresh.peer_refresh_on_lock = true;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_peer_refreshed", cred.token);
+        try std.testing.expectEqual(@as(usize, 0), MockRefresh.post_calls);
+    }
+
+    // 3. Lock timeout with >2m remaining -> skips exchange and returns valid current token.
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_timeout_still_valid",
+        .refresh_token = "ghr_timeout_rt",
+        .expires_in = 28800,
+        .expires_at = MockRefresh.now_ts + 300, // 5m remaining (> 2m lockTimeoutRefreshLeeway)
+    });
+    MockRefresh.lock_outcome = .timed_out;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_timeout_still_valid", cred.token);
+        try std.testing.expectEqual(@as(usize, 0), MockRefresh.post_calls);
+    }
+    MockRefresh.lock_outcome = .acquired;
+
+    // 4. Normal rotation persists new access_token & refresh_token back to keyring.
+    MockRefresh.mode = .rotate;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_rotated_2", cred.token);
+        try std.testing.expectEqual(@as(usize, 1), MockRefresh.post_calls);
+        try std.testing.expectEqual(@as(?i64, MockRefresh.now_ts + 28800), cred.expires_at);
+    }
+
+    // 5. Server omits refresh_token -> RFC 6749 retains `ghr_rotated_2`.
+    MockRefresh.now_ts += 28800 - 60;
+    MockRefresh.mode = .omit_rt;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_rotated_3", cred.token);
+        const stored = try FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice");
+        defer gpa.free(stored);
+        const rec = try parseRefreshableJson(gpa, stored);
+        defer rec.deinit(gpa);
+        try std.testing.expectEqualStrings("ghr_rotated_2", rec.refresh_token);
+    }
+
+    // 6. Transient NetworkFailure while now < expires_at returns existing valid token; once >= expires_at propagates error.
+    MockRefresh.now_ts += 28800 - 120; // 2m remaining
+    MockRefresh.mode = .net_fail;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_rotated_3", cred.token);
+    }
+    MockRefresh.now_ts += 300; // past expires_at
+    try std.testing.expectError(error.NetworkFailure, lookupStoredCredential(gpa, "example.ghe.com", null));
+
+    // 7. Peer rotated under a different state dir -> adopted even when `lock.isHeld()` is true!
+    MockRefresh.lock_outcome = .acquired;
+    MockRefresh.mode = .bad_rt_peer_rotated;
+    {
+        const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+        defer cred.deinit(gpa);
+        try std.testing.expectEqualStrings("gho_peer_won_race", cred.token);
+    }
+
+    // 8. Locked (`lock_held`) + `bad_refresh_token` -> deletes only `alice`, preserves `otheruser`, returns RefreshTokenExpired!
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_dead",
+        .refresh_token = "ghr_dead",
+        .expires_in = 28800,
+        .expires_at = MockRefresh.now_ts - 10,
+    });
+    MockRefresh.lock_outcome = .acquired;
+    MockRefresh.mode = .bad_rt;
+    try std.testing.expectError(error.RefreshTokenExpired, lookupStoredCredential(gpa, "example.ghe.com", null));
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice"));
+    const other = (try lookupStoredCredential(gpa, "example.ghe.com", "otheruser")).?;
+    defer other.deinit(gpa);
+    try std.testing.expectEqualStrings("gho_other_keep", other.token);
+}
+
+test "loginOAuth --expiring sends offline_access and stores refreshable credentials; export/import and diagnose handle refreshable accounts" {
+    const gpa = std.testing.allocator;
+    FakeStore.reset(gpa);
+    defer FakeStore.reset(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io.Threaded.global_single_threaded.io();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const config_dir = try std.fs.path.join(gpa, &.{ root, "gh-cfg" });
+    defer gpa.free(config_dir);
+    const state_dir = try std.fs.path.join(gpa, &.{ root, "gh-state" });
+    defer gpa.free(state_dir);
+    const export_default_dir = try std.fs.path.join(gpa, &.{ root, "exp-default" });
+    defer gpa.free(export_default_dir);
+    const export_full_dir = try std.fs.path.join(gpa, &.{ root, "exp-full" });
+    defer gpa.free(export_full_dir);
+
+    const LoginMocks = struct {
+        var now_ts: i64 = 1797800000;
+        var saw_offline_access: bool = false;
+        var refresh_calls: usize = 0;
+
+        fn nowFn() i64 {
+            return now_ts;
+        }
+
+        fn postFormJson(alloc: Allocator, url: []const u8, body: []const u8) AuthError![]u8 {
+            if (std.mem.endsWith(u8, url, "/login/device/code")) {
+                saw_offline_access = std.mem.indexOf(u8, body, "offline_access") != null;
+                return alloc.dupe(
+                    u8,
+                    "{\"device_code\":\"dev_ref\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://example.ghe.com/login/device\",\"expires_in\":900,\"interval\":1}",
+                );
+            }
+            if (std.mem.indexOf(u8, body, "grant_type=refresh_token") != null) {
+                refresh_calls += 1;
+                return alloc.dupe(
+                    u8,
+                    "{\"access_token\":\"gho_export_refreshed\",\"refresh_token\":\"ghr_export_refreshed\",\"expires_in\":28800,\"refresh_token_expires_in\":15897600}",
+                );
+            }
+            return alloc.dupe(
+                u8,
+                "{\"access_token\":\"gho_login_exp\",\"refresh_token\":\"ghr_login_exp\",\"expires_in\":28800,\"refresh_token_expires_in\":15897600}",
+            );
+        }
+
+        fn getJsonWithToken(alloc: Allocator, url: []const u8, _: []const u8) AuthError![]u8 {
+            if (!std.mem.eql(u8, "https://api.example.ghe.com/user", url)) return error.AuthenticationFailed;
+            return alloc.dupe(u8, "{\"login\":\"alice\"}");
+        }
+
+        fn openBrowser(_: Allocator, _: *Io.Writer, _: []const u8) AuthError!void {}
+
+        fn noSleep(_: u32) void {}
+    };
+
+    LoginMocks.saw_offline_access = false;
+    LoginMocks.refresh_calls = 0;
+
+    setTestOverrides(FakeStore.store, config_dir);
+    defer setTestOverrides(null, null);
+    setRefreshTestOverrides(state_dir, LoginMocks.nowFn, null);
+    setHttpTransportTestOverride(.{
+        .postFormJson = LoginMocks.postFormJson,
+        .getJsonWithToken = LoginMocks.getJsonWithToken,
+    });
+    defer setHttpTransportTestOverride(null);
+    browser_open_override = LoginMocks.openBrowser;
+    defer browser_open_override = null;
+    poll_sleep_override = LoginMocks.noSleep;
+    defer poll_sleep_override = null;
+
+    var stdout = Io.Writer.Allocating.init(gpa);
+    defer stdout.deinit();
+    var stderr = Io.Writer.Allocating.init(gpa);
+    defer stderr.deinit();
+
+    // 1. `keyring gh login -h example.ghe.com --device --expiring`
+    const login_code = try runLogin(gpa, .{
+        .hostname = "example.ghe.com",
+        .mode = .device,
+        .expiring = true,
+    }, &stdout.writer, &stderr.writer);
+    try std.testing.expectEqual(@as(u8, 0), login_code);
+    try std.testing.expect(LoginMocks.saw_offline_access);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "refreshable, expires ") != null);
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", "alice"));
+
+    // 2. `diagnoseHosts` reports refreshable expiry without calling HTTP.
+    stdout.clearRetainingCapacity();
+    try diagnoseHosts(gpa, &stdout.writer);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "gh host example.ghe.com: active user alice (token: refreshable, expires ") != null);
+    try std.testing.expectEqual(@as(usize, 0), LoginMocks.refresh_calls);
+
+    // 3a. Refuses to export onto the active GH config directory (would overwrite active hosts.yml).
+    stdout.clearRetainingCapacity();
+    stderr.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 2), try runExportWithOptions(gpa, .{
+        .dir = config_dir,
+        .include_refresh_tokens = false,
+    }, &stdout.writer, &stderr.writer));
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "refusing to overwrite active GitHub CLI config") != null);
+
+    // 3. Advance clock into 10m leeway -> default `gh export` refreshes and exports access token ONLY (no refresh_token in YAML!).
+    LoginMocks.now_ts += 28800 - 120;
+    stdout.clearRetainingCapacity();
+    stderr.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try runExportWithOptions(gpa, .{
+        .dir = export_default_dir,
+        .include_refresh_tokens = false,
+    }, &stdout.writer, &stderr.writer));
+    try std.testing.expectEqual(@as(usize, 1), LoginMocks.refresh_calls);
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "(access token only, expires ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "--include-refresh-tokens") != null);
+
+    const default_exported_path = try std.fs.path.join(gpa, &.{ export_default_dir, hosts_filename });
+    defer gpa.free(default_exported_path);
+    const default_yaml = try Io.Dir.cwd().readFileAlloc(io, default_exported_path, gpa, .limited(64 * 1024));
+    defer gpa.free(default_yaml);
+    try std.testing.expect(std.mem.indexOf(u8, default_yaml, "oauth_token: gho_export_refreshed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, default_yaml, "refreshable_oauth_token") == null);
+    try std.testing.expect(std.mem.indexOf(u8, default_yaml, "ghr_export_refreshed") == null);
+
+    // 4. `gh export --include-refresh-tokens` exports full `refreshable_oauth_token` + rotation warning, then `gh import` round-trips it!
+    stdout.clearRetainingCapacity();
+    stderr.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try runExportWithOptions(gpa, .{
+        .dir = export_full_dir,
+        .include_refresh_tokens = true,
+    }, &stdout.writer, &stderr.writer));
+    try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "single-use rotating refresh token") != null);
+
+    const full_exported_path = try std.fs.path.join(gpa, &.{ export_full_dir, hosts_filename });
+    defer gpa.free(full_exported_path);
+    const full_yaml = try Io.Dir.cwd().readFileAlloc(io, full_exported_path, gpa, .limited(64 * 1024));
+    defer gpa.free(full_yaml);
+    try std.testing.expect(std.mem.indexOf(u8, full_yaml, "refreshable_oauth_token:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_yaml, "refresh_token: ghr_export_refreshed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full_yaml, "\n    oauth_token:") == null);
+
+    // Import into a clean keyring that previously held a stale legacy token -> legacy slot purged, refreshable restored!
+    FakeStore.reset(gpa);
+    try FakeStore.set(gpa, "gh:example.ghe.com", "alice", "gho_stale_to_purge");
+    try FakeStore.set(gpa, "gh:example.ghe.com", "", "gho_stale_to_purge");
+    stdout.clearRetainingCapacity();
+    stderr.clearRetainingCapacity();
+    var empty_in = Io.Reader.fixed("");
+    try std.testing.expectEqual(@as(u8, 0), try runImport(gpa, export_full_dir, &empty_in, &stdout.writer, &stderr.writer));
+    try std.testing.expect(std.mem.indexOf(u8, stdout.written(), "(refreshable)") != null);
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", "alice"));
+    try std.testing.expectError(error.EntryNotFound, FakeStore.get(gpa, "gh:example.ghe.com", ""));
+    const imported_raw = try FakeStore.get(gpa, "gh:_refreshable:example.ghe.com", "alice");
+    defer gpa.free(imported_raw);
+    try std.testing.expect(std.mem.indexOf(u8, imported_raw, "ghr_export_refreshed") != null);
+}
+
+test "refreshable plaintext hosts.yml fallback refreshes in place, Locked fails closed, and post-refresh persist failure propagates StorageFailure" {
+    const gpa = std.testing.allocator;
+    FakeStore.reset(gpa);
+    defer FakeStore.reset(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = Io.Threaded.global_single_threaded.io();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const config_dir = try std.fs.path.join(gpa, &.{ root, "gh-cfg" });
+    defer gpa.free(config_dir);
+    const state_dir = try std.fs.path.join(gpa, &.{ root, "gh-state" });
+    defer gpa.free(state_dir);
+
+    const NoAccessStore = struct {
+        fn get(_: Allocator, _: []const u8, _: []const u8) SecretError![]u8 {
+            return error.NoStorageAccess;
+        }
+        fn set(_: Allocator, _: []const u8, _: []const u8, _: []const u8) SecretError!void {
+            return error.NoStorageAccess;
+        }
+        fn delete(_: Allocator, _: []const u8, _: []const u8) SecretError!void {
+            return error.NoStorageAccess;
+        }
+        const store: SecretStore = .{ .get = get, .set = set, .delete = delete };
+    };
+
+    const LockedStore = struct {
+        fn get(_: Allocator, _: []const u8, _: []const u8) SecretError![]u8 {
+            return error.Locked;
+        }
+        fn set(_: Allocator, _: []const u8, _: []const u8, _: []const u8) SecretError!void {
+            return error.Locked;
+        }
+        fn delete(_: Allocator, _: []const u8, _: []const u8) SecretError!void {
+            return error.Locked;
+        }
+        const store: SecretStore = .{ .get = get, .set = set, .delete = delete };
+    };
+
+    const FailOnSetStore = struct {
+        fn get(alloc: Allocator, svc: []const u8, acc: []const u8) SecretError![]u8 {
+            return FakeStore.get(alloc, svc, acc);
+        }
+        fn set(_: Allocator, _: []const u8, _: []const u8, _: []const u8) SecretError!void {
+            return error.StorageFailure;
+        }
+        fn delete(alloc: Allocator, svc: []const u8, acc: []const u8) SecretError!void {
+            return FakeStore.delete(alloc, svc, acc);
+        }
+        const store: SecretStore = .{ .get = get, .set = set, .delete = delete };
+    };
+
+    const MockPlainRefresh = struct {
+        var now_ts: i64 = 1797800000;
+        fn nowFn() i64 {
+            return now_ts;
+        }
+        fn postFormJson(alloc: Allocator, _: []const u8, _: []const u8) AuthError![]u8 {
+            return alloc.dupe(
+                u8,
+                "{\"access_token\":\"gho_yaml_rotated\",\"refresh_token\":\"ghr_yaml_rotated\",\"expires_in\":28800}",
+            );
+        }
+        fn getJsonWithToken(_: Allocator, _: []const u8, _: []const u8) AuthError![]u8 {
+            return error.AuthenticationFailed;
+        }
+    };
+
+    setRefreshTestOverrides(state_dir, MockPlainRefresh.nowFn, null);
+    defer setTestOverrides(null, null);
+    setHttpTransportTestOverride(.{
+        .postFormJson = MockPlainRefresh.postFormJson,
+        .getJsonWithToken = MockPlainRefresh.getJsonWithToken,
+    });
+    defer setHttpTransportTestOverride(null);
+
+    // 1. Locked keyring MUST fail closed without creating plaintext hosts.yml.
+    setTestOverrides(LockedStore.store, config_dir);
+    try std.testing.expectError(error.Locked, saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_locked_at",
+        .refresh_token = "ghr_locked_rt",
+        .expires_in = 28800,
+        .expires_at = MockPlainRefresh.now_ts + 28800,
+    }));
+    const hosts_path = try std.fs.path.join(gpa, &.{ config_dir, hosts_filename });
+    defer gpa.free(hosts_path);
+    try std.testing.expect(readFileIfExists(gpa, hosts_path) == null);
+
+    // 2. NoStorageAccess falls back to plaintext `hosts.yml` and refreshes in place back to `hosts.yml`.
+    setTestOverrides(NoAccessStore.store, config_dir);
+    const stored_in_kr = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_yaml_initial",
+        .refresh_token = "ghr_yaml_initial",
+        .expires_in = 28800,
+        .expires_at = MockPlainRefresh.now_ts + 60, // inside 10m leeway
+    });
+    try std.testing.expect(!stored_in_kr);
+    const cred = (try lookupStoredCredential(gpa, "example.ghe.com", null)).?;
+    defer cred.deinit(gpa);
+    try std.testing.expectEqualStrings("gho_yaml_rotated", cred.token);
+    try std.testing.expect(!cred.stored_in_keyring);
+
+    const updated_yaml = try Io.Dir.cwd().readFileAlloc(io, hosts_path, gpa, .limited(64 * 1024));
+    defer gpa.free(updated_yaml);
+    try std.testing.expect(std.mem.indexOf(u8, updated_yaml, "access_token: gho_yaml_rotated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, updated_yaml, "refresh_token: ghr_yaml_rotated") != null);
+
+    // 3. Keyring persistence failure after refresh fails closed with StorageFailure,
+    //    and a failed keyring overwrite whose stale refreshable entry survives deletion fails closed.
+    setTestOverrides(FakeStore.store, config_dir);
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_before_fail",
+        .refresh_token = "ghr_before_fail",
+        .expires_in = 28800,
+        .expires_at = MockPlainRefresh.now_ts + 60,
+    });
+    setTestOverrides(FailOnSetStore.store, config_dir);
+    try std.testing.expectError(error.StorageFailure, lookupStoredCredential(gpa, "example.ghe.com", null));
+
+    const StickyStaleStore = struct {
+        fn get(alloc: Allocator, svc: []const u8, acc: []const u8) SecretError![]u8 {
+            return FakeStore.get(alloc, svc, acc);
+        }
+        fn set(_: Allocator, _: []const u8, _: []const u8, _: []const u8) SecretError!void {
+            return error.StorageFailure;
+        }
+        fn delete(_: Allocator, _: []const u8, _: []const u8) SecretError!void {
+            return error.StorageFailure;
+        }
+        const store: SecretStore = .{ .get = get, .set = set, .delete = delete };
+    };
+    setTestOverrides(StickyStaleStore.store, config_dir);
+    try std.testing.expectError(error.StorageFailure, saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_would_be_shadowed",
+        .refresh_token = "ghr_would_be_shadowed",
+        .expires_in = 28800,
+        .expires_at = MockPlainRefresh.now_ts + 28800,
+    }));
+
+    // 4. `lookupStoredKeyringCredentialWithPolicy(.none)` reads `gh:_refreshable:<host>` without
+    //    HTTP refresh (used by `copilot status`), while `.auto` refreshes it, and plaintext YAML
+    //    refreshable records are never returned by keyring-only lookup.
+    setTestOverrides(FakeStore.store, config_dir);
+    const KeyringOnlyMock = struct {
+        var calls: usize = 0;
+        fn postFormJson(alloc: Allocator, _: []const u8, _: []const u8) AuthError![]u8 {
+            calls += 1;
+            return alloc.dupe(
+                u8,
+                "{\"access_token\":\"gho_kr_auto_refreshed\",\"refresh_token\":\"ghr_kr_rt2\",\"expires_in\":28800}",
+            );
+        }
+        fn getJsonWithToken(_: Allocator, _: []const u8, _: []const u8) AuthError![]u8 {
+            return error.AuthenticationFailed;
+        }
+    };
+    KeyringOnlyMock.calls = 0;
+    setHttpTransportTestOverride(.{
+        .postFormJson = KeyringOnlyMock.postFormJson,
+        .getJsonWithToken = KeyringOnlyMock.getJsonWithToken,
+    });
+    _ = try saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_kr_before",
+        .refresh_token = "ghr_kr_rt1",
+        .expires_in = 28800,
+        .expires_at = MockPlainRefresh.now_ts + 60,
+    });
+    {
+        const no_ref = (try lookupStoredKeyringCredentialWithPolicy(gpa, "example.ghe.com", "alice", .none)).?;
+        defer no_ref.deinit(gpa);
+        try std.testing.expect(no_ref.refreshable);
+        try std.testing.expectEqualStrings("gho_kr_before", no_ref.token);
+        try std.testing.expectEqual(@as(usize, 0), KeyringOnlyMock.calls);
+    }
+    {
+        const auto_ref = (try lookupStoredKeyringCredential(gpa, "example.ghe.com", "alice")).?;
+        defer auto_ref.deinit(gpa);
+        try std.testing.expect(auto_ref.refreshable);
+        try std.testing.expectEqualStrings("gho_kr_auto_refreshed", auto_ref.token);
+        try std.testing.expectEqual(@as(usize, 1), KeyringOnlyMock.calls);
+    }
 }

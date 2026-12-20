@@ -48,11 +48,13 @@ keyring -b ado get https://pkgs.dev.azure.com/myorg/_packaging/feed/pypi/simple/
 # Export Azure CLI cache or GitHub CLI credentials for a headless machine.
 keyring az export /tmp/az-export
 keyring gh export /tmp/gh-export
+keyring gh export --include-refresh-tokens /tmp/gh-export
 
 # Authenticate with GitHub (github.com, *.ghe.com data residency, or GHES) and configure Git.
 keyring gh login
 keyring gh login -h example.ghe.com -s "repo read:org" -w
 keyring gh login --hostname example.ghe.com --scopes "repo read:packages" --device
+keyring gh login -h example.ghe.com --expiring
 keyring git config
 keyring git config -h example.ghe.com
 keyring git config -h example.ghe.com -g
@@ -123,9 +125,11 @@ Typed credential providers layer target normalization, `get`/`login`/`logout` li
 
 ## GitHub login and Git credential helper (`keyring gh` and `keyring git`)
 
-`keyring gh login [-h|--hostname <host>] [-s|--scopes <scopes>] [-w|--web | --device]` authenticates to `github.com`, GitHub Enterprise Cloud with data residency (`*.ghe.com`), or GitHub Enterprise Server, storing OAuth tokens in the OS keyring (`gh:<host>`) and updating `hosts.yml` (`$GH_CONFIG_DIR/hosts.yml` or `~/.config/gh/hosts.yml`). Use `-s` / `--scopes <scopes>` to request custom OAuth scopes (default `repo read:org gist workflow`), and `-w` / `--web` or `--device` to select browser PKCE vs. device-code login explicitly.
+`keyring gh login [-h|--hostname <host>] [-s|--scopes <scopes>] [-w|--web | --device] [--expiring]` authenticates to `github.com`, GitHub Enterprise Cloud with data residency (`*.ghe.com`), or GitHub Enterprise Server, storing OAuth tokens in the OS keyring (`gh:<host>` for non-expiring tokens, or `gh:_refreshable:<host>` JSON records when the server issues an expiring refreshable token) and updating `hosts.yml` (`$GH_CONFIG_DIR/hosts.yml` or `~/.config/gh/hosts.yml`). Use `-s` / `--scopes <scopes>` to request custom OAuth scopes (default `repo read:org gist workflow`), `-w` / `--web` or `--device` to select browser vs. device-code login explicitly, and `--expiring` to append the `offline_access` scope (matching `gh auth login --expiring`).
 
-`keyring git credential <get|store|erase>` (or invoking the binary via a `git-credential-keyring` symlink) implements the Git credential helper protocol over HTTPS for `github.com`, GitHub Enterprise Cloud with data residency (`*.ghe.com`, resolving REST calls to `https://api.<tenant>.ghe.com/user`), GitHub Enterprise Server, Azure DevOps (`dev.azure.com` and `*.visualstudio.com`), and generic HTTPS hosts stored in the active `keyring` backend.
+When a stored credential is refreshable (`gh:_refreshable:<host>` or plaintext `refreshable_oauth_token` in `hosts.yml`), `keyring` automatically exchanges the refresh token within 10 minutes of access-token expiry while coordinating across `gh` and `keyring` processes via `<GH_STATE_DIR>/refresh.lock`. `keyring gh export <dir>` refreshes near-expiry accounts and exports only the current short-lived `oauth_token` by default so single-use rotating refresh tokens on the source machine are not invalidated by remote VMs; pass `--include-refresh-tokens` when migrating credentials to another machine. `keyring gh import` supports both `oauth_token` and `refreshable_oauth_token` entries and removes opposing slots so legacy entries never shadow refreshable credentials.
+
+`keyring git credential <get|store|erase>` (or invoking the binary via a `git-credential-keyring` symlink) implements the Git credential helper protocol over HTTPS for `github.com`, GitHub Enterprise Cloud with data residency (`*.ghe.com`, resolving REST calls to `https://api.<tenant>.ghe.com/user`), GitHub Enterprise Server, Azure DevOps (`dev.azure.com` and `*.visualstudio.com`), and generic HTTPS hosts stored in the active `keyring` backend. For refreshable GitHub credentials on Git 2.46+ (`capability[]=authtype`), `keyring git credential get` emits `authtype=Basic` with `ephemeral=1` so chained credential caches do not persist short-lived access tokens; when a refresh token has been rejected or expired, it prints a re-authentication notice on `stderr` and exits cleanly without launching an interactive browser prompt.
 
 Run `keyring git config` to configure `keyring` globally as your Git credential helper, or `keyring git config --hostname example.ghe.com` (`-h example.ghe.com`) to scope it to a specific host. When multiple GitHub accounts are stored in `gh:<host>` and `~/.config/gh/hosts.yml`, specifying a username in the remote URL (such as `https://alice@github.com/owner/repo.git`) or `credential.<url>.username` selects that account directly; otherwise the active `gh` user for that host is used, or an interactive OAuth login is initiated on demand.
 

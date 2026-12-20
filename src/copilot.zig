@@ -2791,7 +2791,7 @@ fn runStatus(
                     status_label = "stored in plaintext config.json";
                 } else if (isDefaultNativeStoreActive()) {
                     if (extractBareHostAlloc(a, u.host) catch null) |bare| {
-                        if (gh.lookupStoredKeyringCredential(a, bare, u.login) catch null) |gh_cred| {
+                        if (gh.lookupStoredKeyringCredentialWithPolicy(a, bare, u.login, .none) catch null) |gh_cred| {
                             defer gh_cred.deinit(a);
                             if (!gh_cred.from_env and
                                 gh_cred.stored_in_keyring and
@@ -3756,3 +3756,4 @@ test "unconfigured file backend fails closed with exit 4 before interactive OAut
         try std.testing.expectEqual(@as(u8, 4), try run(gpa, subcmd, &empty_in, &out.writer, &err_out.writer));
     }
 }
+

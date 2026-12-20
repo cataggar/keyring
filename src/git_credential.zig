@@ -226,10 +226,29 @@ pub fn runCredential(
     if (gh.isGitHubHost(a, host)) {
         switch (op) {
             .get => {
-                const cred = (gh.getOrLoginGitCredential(a, host, req.username, true, stderr) catch {
+                const maybe_cred = gh.getOrLoginGitCredential(a, host, req.username, true, stderr) catch |err| {
+                    if (err == error.RefreshTokenExpired) {
+                        const canonical = gh.normalizeHostnameAlloc(a, host) catch host;
+                        stderr.print(
+                            "the token for {s} has expired; please run 'keyring gh login -h {s}' or 'gh auth login -h {s}' to re-authenticate\n",
+                            .{ canonical, canonical, canonical },
+                        ) catch {};
+                        stderr.flush() catch {};
+                    }
                     return 0;
-                }) orelse return 0;
+                };
+                const cred = maybe_cred orelse return 0;
                 defer cred.deinit(a);
+                if (cred.refreshable) {
+                    if (req.authtype_capability) {
+                        try writeEphemeralBasicCredentialOutput(a, stdout, host, cred.username, cred.token);
+                        return 0;
+                    }
+                    stderr.writeAll(
+                        "WARNING: keyring: this git version cannot mark the expiring token as non-cacheable; upgrade to git 2.46 or newer, or avoid a credential caching helper, to prevent a stale token being reused\n",
+                    ) catch {};
+                    stderr.flush() catch {};
+                }
                 try writeCredentialOutput(stdout, host, cred.username, cred.token);
                 return 0;
             },
@@ -238,7 +257,7 @@ pub fn runCredential(
                 return 0;
             },
             .erase => {
-                _ = gh.eraseStoredCredential(a, host, req.username) catch {};
+                _ = gh.eraseGitCredential(a, host, req.username, req.password) catch {};
                 return 0;
             },
         }
@@ -334,6 +353,39 @@ fn writeCredentialOutput(
     try stdout.print(
         "protocol=https\nhost={s}\nusername={s}\npassword={s}\n\n",
         .{ host, username, password },
+    );
+    try stdout.flush();
+}
+
+/// Emit an ephemeral Basic credential under Git's `authtype` capability
+/// (Git 2.46+, matching `gh auth git-credential`) so chained caching helpers do
+/// not persist a short-lived refreshable access token.
+fn writeEphemeralBasicCredentialOutput(
+    gpa: Allocator,
+    stdout: *Io.Writer,
+    host: []const u8,
+    username: []const u8,
+    password: []const u8,
+) !void {
+    if (hasNewlineOrNul(host) or hasNewlineOrNul(username) or hasNewlineOrNul(password)) {
+        return;
+    }
+    const combined = try std.fmt.allocPrint(gpa, "{s}:{s}", .{ username, password });
+    defer {
+        std.crypto.secureZero(u8, combined);
+        gpa.free(combined);
+    }
+    const enc_len = std.base64.standard.Encoder.calcSize(combined.len);
+    const encoded = try gpa.alloc(u8, enc_len);
+    defer {
+        std.crypto.secureZero(u8, encoded);
+        gpa.free(encoded);
+    }
+    _ = std.base64.standard.Encoder.encode(encoded, combined);
+
+    try stdout.print(
+        "capability[]=authtype\nprotocol=https\nhost={s}\nusername={s}\nauthtype=Basic\ncredential={s}\nephemeral=1\n\n",
+        .{ host, username, encoded },
     );
     try stdout.flush();
 }
@@ -892,4 +944,101 @@ test "runCredential honors null_backend (--disable) without wiping hosts.yml and
     // 3. Oversized stdin stream is bounded and rejected cleanly.
     var oversized = Io.Reader.fixed("protocol=https\nhost=git.example.org\nusername=deploy\npassword=secret\n\n");
     try std.testing.expectError(error.StreamTooLong, readCredentialStdin(gpa, &oversized, 16));
+}
+
+test "runCredential emits ephemeral Basic output for refreshable tokens, warns without authtype, and handles expired refresh tokens cleanly" {
+    const gpa = std.testing.allocator;
+    gh.FakeStore.reset(gpa);
+    defer gh.FakeStore.reset(gpa);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = Io.Threaded.global_single_threaded.io();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const config_dir = try std.fs.path.join(gpa, &.{ root, "gh-cfg" });
+    defer gpa.free(config_dir);
+    const state_dir = try std.fs.path.join(gpa, &.{ root, "gh-state" });
+    defer gpa.free(state_dir);
+
+    const MockExpiredHttp = struct {
+        var now_ts: i64 = 1797800000;
+
+        fn nowFn() i64 {
+            return now_ts;
+        }
+
+        fn postFormJson(alloc: Allocator, _: []const u8, _: []const u8) gh.AuthError![]u8 {
+            return alloc.dupe(u8, "{\"error\":\"bad_refresh_token\"}");
+        }
+
+        fn getJsonWithToken(_: Allocator, _: []const u8, _: []const u8) gh.AuthError![]u8 {
+            return error.AuthenticationFailed;
+        }
+    };
+
+    gh.setTestOverrides(gh.FakeStore.store, config_dir);
+    defer gh.setTestOverrides(null, null);
+    gh.setRefreshTestOverrides(state_dir, MockExpiredHttp.nowFn, null);
+    gh.setHttpTransportTestOverride(.{
+        .postFormJson = MockExpiredHttp.postFormJson,
+        .getJsonWithToken = MockExpiredHttp.getJsonWithToken,
+    });
+    defer gh.setHttpTransportTestOverride(null);
+
+    _ = try gh.saveRefreshableUserCredential(gpa, "example.ghe.com", "alice", .{
+        .access_token = "gho_ephemeral_tok",
+        .refresh_token = "ghr_ephemeral_rt",
+        .expires_in = 28800,
+        .expires_at = MockExpiredHttp.now_ts + 3600,
+    });
+
+    // 1. Git 2.46+ (`capability[]=authtype`) -> `authtype=Basic`, base64(user:token), `ephemeral=1`.
+    {
+        var stdin = Io.Reader.fixed("capability[]=authtype\nprotocol=https\nhost=example.ghe.com\n\n");
+        var stdout = Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        var stderr = Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+
+        try std.testing.expectEqual(@as(u8, 0), try runCredential(gpa, .get, &stdin, &stdout.writer, &stderr.writer));
+        try std.testing.expectEqualStrings("", stderr.written());
+        try std.testing.expectEqualStrings(
+            "capability[]=authtype\nprotocol=https\nhost=example.ghe.com\nusername=alice\nauthtype=Basic\ncredential=YWxpY2U6Z2hvX2VwaGVtZXJhbF90b2s=\nephemeral=1\n\n",
+            stdout.written(),
+        );
+    }
+
+    // 2. Older Git (no `authtype` capability) -> standard username/password + non-cacheable warning on stderr.
+    {
+        var stdin = Io.Reader.fixed("protocol=https\nhost=example.ghe.com\n\n");
+        var stdout = Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        var stderr = Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+
+        try std.testing.expectEqual(@as(u8, 0), try runCredential(gpa, .get, &stdin, &stdout.writer, &stderr.writer));
+        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "WARNING: keyring: this git version cannot mark the expiring token as non-cacheable") != null);
+        try std.testing.expectEqualStrings(
+            "protocol=https\nhost=example.ghe.com\nusername=alice\npassword=gho_ephemeral_tok\n\n",
+            stdout.written(),
+        );
+    }
+
+    // 3. Expired/rejected refresh token -> prints re-auth message on stderr and returns empty stdout without interactive login.
+    MockExpiredHttp.now_ts += 3600 + 60;
+    {
+        var stdin = Io.Reader.fixed("capability[]=authtype\nprotocol=https\nhost=example.ghe.com\n\n");
+        var stdout = Io.Writer.Allocating.init(gpa);
+        defer stdout.deinit();
+        var stderr = Io.Writer.Allocating.init(gpa);
+        defer stderr.deinit();
+
+        try std.testing.expectEqual(@as(u8, 0), try runCredential(gpa, .get, &stdin, &stdout.writer, &stderr.writer));
+        try std.testing.expectEqualStrings("", stdout.written());
+        try std.testing.expect(std.mem.indexOf(u8, stderr.written(), "the token for example.ghe.com has expired; please run 'keyring gh login -h example.ghe.com' or 'gh auth login -h example.ghe.com' to re-authenticate") != null);
+    }
 }
